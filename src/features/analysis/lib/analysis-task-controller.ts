@@ -4,17 +4,22 @@ import type { VideoPlatform } from "@/features/platform/types"
 
 export type AnalysisTaskPhase = "loading-transcript" | "analyzing" | "finalizing" | "cancelling"
 
+export const AI_CONSENT_REVISION_CHANGED = Symbol()
+
 export type AnalysisTaskSnapshot = {
+  localSourceId?: string
   taskId: string
-  sourceTabId: number
-  platform: VideoPlatform
-  videoId: string
+  videoTarget?: import("@/lib/runtime/messages").VideoTarget
+  sourceTabId: number | null
+  platform: VideoPlatform | null
+  videoId: string | null
   partId: string | null
   contentKey: string
   title: string
   author: string | null
   canonicalUrl: string | null
   providerProfileId: string
+  displayedProvider?: import("@/features/settings/lib/settings-storage").ProviderConfigRecord
   providerBaseUrl: string
   providerModel: string
   generationTimeoutSec: number
@@ -89,7 +94,9 @@ export class AnalysisTaskController {
           taskId: taskSnapshot.taskId,
           signal: controller.signal,
           setPhase: (phase) => {
-            if (!this.isCurrent(taskSnapshot.taskId)) return
+            if (!this.isCurrent(taskSnapshot.taskId)
+              || controller.signal.aborted
+              || this.activeTask?.phase === "cancelling") return
             const progress = phase === "analyzing" ? this.activeTask?.progress : undefined
             this.activeTask = { snapshot: taskSnapshot, phase, ...(progress ? { progress } : {}) }
             this.notify()
@@ -114,14 +121,14 @@ export class AnalysisTaskController {
     })()
   }
 
-  cancel(): boolean {
+  cancel(reason?: typeof AI_CONSENT_REVISION_CHANGED): boolean {
     if (!this.activeTask || !this.activeAbortController) return false
     if (this.activeTask.phase === "finalizing") return false
     if (this.activeTask.phase !== "cancelling") {
       this.activeTask = { snapshot: this.activeTask.snapshot, phase: "cancelling" }
       this.notify()
     }
-    this.activeAbortController.abort()
+    this.activeAbortController.abort(reason)
     return true
   }
 

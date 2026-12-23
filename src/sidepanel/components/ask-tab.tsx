@@ -1,4 +1,5 @@
-import { FileText, MessageCircleQuestion, Plus, Settings2, Sparkles } from "lucide-react"
+import { useEffect, useRef, useState } from "react"
+import { FileText, History, MessageCircleQuestion, Plus, Settings2, Sparkles } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
@@ -60,6 +61,7 @@ type AskTabProps = {
   onOpenSettings: () => void
   onOpenOverview: () => void
   onLoadTranscript: () => void | Promise<void>
+  onCancelLoad: () => void
   formatTimestamp: (timestampSeconds: number) => string
 }
 
@@ -96,83 +98,154 @@ export function AskTab({
   onOpenSettings,
   onOpenOverview,
   onLoadTranscript,
+  onCancelLoad,
   formatTimestamp,
 }: AskTabProps) {
   const { t } = useI18n()
   const requirement = getAskRequirement({ hasProvider, hasAnalysis, hasTranscript })
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const historyRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!historyOpen) return
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!historyRef.current?.contains(event.target as Node)) {
+        setHistoryOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setHistoryOpen(false)
+      }
+    }
+    window.addEventListener("pointerdown", handlePointerDown)
+    window.addEventListener("keydown", handleKeyDown)
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown)
+      window.removeEventListener("keydown", handleKeyDown)
+    }
+  }, [historyOpen])
 
   if (requirement === "provider") {
     return (
-      <EmptyState
-        className="border border-dashed border-border/70 bg-card/70"
-        icon={<Settings2 />}
-        title={t("ask.configureProvider")}
-        description={t("ask.configureDescription")}
-        action={<Button onClick={onOpenSettings}>{t("overview.configureProvider")}</Button>}
-      />
+      <div className="min-w-0" data-layout-check="ask-tab">
+        <EmptyState
+          className="rounded-lg border border-dashed border-border bg-card p-6"
+          icon={<Settings2 />}
+          title={t("ask.configureProvider")}
+          description={t("ask.configureDescription")}
+          action={<Button size="sm" onClick={onOpenSettings}>{t("overview.configureProvider")}</Button>}
+        />
+      </div>
     )
   }
 
   if (requirement === "analysis") {
     return (
-      <EmptyState
-        className="border border-dashed border-border/70 bg-card/70"
-        icon={<Sparkles />}
-        title={t("ask.generateFirst")}
-        description={t("ask.generateDescription")}
-        action={<Button onClick={onOpenOverview}>{t("ask.generateFirst")}</Button>}
-      />
+      <div className="min-w-0" data-layout-check="ask-tab">
+        <EmptyState
+          className="rounded-lg border border-dashed border-border bg-card p-6"
+          icon={<Sparkles />}
+          title={t("ask.generateFirst")}
+          description={t("ask.generateDescription")}
+          action={<Button size="sm" onClick={onOpenOverview}>{t("ask.generateFirst")}</Button>}
+        />
+      </div>
     )
   }
 
   if (transcriptMismatch && hasProvider && hasAnalysis) {
     return (
-      <EmptyState
-        className="border border-dashed border-border/70 bg-card/70"
-        icon={<FileText />}
-        title={t("ask.transcriptChanged")}
-        description={t("ask.transcriptChangedDescription")}
-        action={<Button onClick={onOpenOverview}>{t("ask.goOverview")}</Button>}
-      />
+      <div className="min-w-0" data-layout-check="ask-tab">
+        <EmptyState
+          className="rounded-lg border border-dashed border-border bg-card p-6"
+          icon={<FileText />}
+          title={t("ask.transcriptChanged")}
+          description={t("ask.transcriptChangedDescription")}
+          action={<Button size="sm" onClick={onOpenOverview}>{t("ask.goOverview")}</Button>}
+        />
+      </div>
     )
   }
 
   if (requirement === "transcript") {
     return (
-      <EmptyState
-        className="border border-dashed border-border/70 bg-card/70"
-        icon={<FileText />}
-        title={t("ask.loadTranscript")}
-        description={t("ask.loadDescription")}
-        action={(
-          <Button disabled={isTranscriptLoading} onClick={onLoadTranscript}>
-            {isTranscriptLoading ? t("task.loadingTranscript") : t("ask.loadTranscript")}
-          </Button>
-        )}
-      />
+      <div className="min-w-0" data-layout-check="ask-tab">
+        <EmptyState
+          className="rounded-lg border border-dashed border-border bg-card p-6"
+          icon={<FileText />}
+          title={t("ask.loadTranscript")}
+          description={t("ask.loadDescription")}
+          action={(
+            <Button size="sm" onClick={isTranscriptLoading ? onCancelLoad : onLoadTranscript}>
+              {isTranscriptLoading ? t("common.cancel") : t("ask.loadTranscript")}
+            </Button>
+          )}
+        />
+      </div>
     )
   }
 
   return (
-    <div className="min-w-0" data-layout-check="ask-tab">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-sm font-medium"><MessageCircleQuestion className="h-4 w-4 text-primary" /> {t("ask.video")}</div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" disabled={isAsking} onClick={onNewChat}><Plus className="h-4 w-4" /> {t("ask.newChat")}</Button>
-          <details className="relative min-w-0">
-            <summary className="inline-flex h-9 cursor-pointer list-none items-center rounded-md border border-input bg-background px-3 text-sm font-medium">{t("ask.history")}</summary>
-            <div className="absolute right-0 top-full z-20 mt-2 min-w-0 max-w-[calc(100vw-1.5rem)] w-[min(28rem,calc(100vw-1.5rem))] overflow-hidden">
-              <QaThreadHistory disabled={isAsking} currentThreadId={currentThreadId} threads={threads} onOpen={onOpenThread} onDelete={onDeleteThread} />
+    <div className="flex min-w-0 flex-col gap-3" data-layout-check="ask-tab">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-foreground">
+          <MessageCircleQuestion className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="truncate">{t("ask.video")}</span>
+        </div>
+        <div ref={historyRef} className="relative flex shrink-0 items-center gap-1.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={isAsking}
+            onClick={onNewChat}
+            className="gap-1"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden />
+            {t("ask.newChat")}
+          </Button>
+          <Button
+            type="button"
+            variant={historyOpen ? "secondary" : "outline"}
+            size="xs"
+            aria-expanded={historyOpen}
+            aria-haspopup="dialog"
+            onClick={() => setHistoryOpen((prev) => !prev)}
+            className="gap-1"
+          >
+            <History className="h-3.5 w-3.5" aria-hidden />
+            {t("ask.history")}
+          </Button>
+          {historyOpen || threads.length > 0 ? (
+            <div
+              className={
+                historyOpen
+                  ? "absolute right-0 top-full z-30 mt-1.5 w-[min(24rem,calc(100vw-1.5rem))] max-w-[calc(100vw-1.5rem)] overflow-x-hidden"
+                  : "hidden max-w-[calc(100vw-1.5rem)] overflow-x-hidden"
+              }
+            >
+              <QaThreadHistory
+                disabled={isAsking}
+                currentThreadId={currentThreadId}
+                threads={threads}
+                onOpen={(threadId) => {
+                  setHistoryOpen(false)
+                  return onOpenThread(threadId)
+                }}
+                onDelete={onDeleteThread}
+              />
             </div>
-          </details>
+          ) : null}
         </div>
       </div>
+
       {providers.length > 0 ? (
-        <div className="mb-3 grid min-w-0 gap-3 sm:grid-cols-2">
-          <label className="grid min-w-0 gap-1.5 text-sm font-medium">
+        <div className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border border-border bg-card p-2.5 min-[350px]:grid-cols-2">
+          <label className="grid min-w-0 gap-1 text-[11px] font-medium text-muted-foreground">
             {t("ask.provider")}
             <Select disabled={isAsking} onValueChange={onProviderChange} value={selectedProviderId}>
-              <SelectTrigger className="min-w-0">
+              <SelectTrigger className="h-8 min-w-0 text-xs text-foreground">
                 <SelectValue placeholder={t("provider.select")}>
                   {providers.find((provider) => provider.id === selectedProviderId)?.name}
                 </SelectValue>
@@ -180,7 +253,7 @@ export function AskTab({
               <SelectContent>
                 <SelectGroup>
                   {providers.map((provider) => (
-                    <SelectItem key={provider.id} value={provider.id}>
+                    <SelectItem key={provider.id} value={provider.id} className="text-xs">
                       {provider.name}
                     </SelectItem>
                   ))}
@@ -188,9 +261,10 @@ export function AskTab({
               </SelectContent>
             </Select>
           </label>
-          <label className="grid min-w-0 gap-1.5 text-sm font-medium">
+          <label className="grid min-w-0 gap-1 text-[11px] font-medium text-muted-foreground">
             {t("ask.model")}
             <Input
+              className="h-8 min-w-0 font-mono text-xs text-foreground"
               disabled={isAsking}
               onChange={(event) => onModelChange(event.target.value)}
               value={selectedModel}
@@ -198,49 +272,51 @@ export function AskTab({
           </label>
         </div>
       ) : null}
+
       {providerConsentPrompt ? (
-        <Alert className="mb-3 border-destructive/30 bg-destructive/5" role="alertdialog">
-          <AlertTitle>{t("ask.providerConsentTitle")}</AlertTitle>
-          <AlertDescription className="space-y-3">
-            <p>
+        <Alert className="border-destructive/50 bg-destructive/5" role="alertdialog">
+          <AlertTitle className="text-xs font-semibold text-foreground">{t("ask.providerConsentTitle")}</AlertTitle>
+          <AlertDescription className="space-y-2.5 text-xs">
+            <p className="leading-relaxed">
               {providerConsentPrompt.kind === "thread"
                 ? t("ask.threadProviderConsentWarning", { provider: providerConsentPrompt.providerName })
                 : t("ask.credentialProviderConsentWarning", { provider: providerConsentPrompt.providerName })}
             </p>
             {providerConsentPrompt.kind === "thread" ? (
-              <p>{t("ask.newConversationContextNote")}</p>
+              <p className="leading-relaxed text-muted-foreground">{t("ask.newConversationContextNote")}</p>
             ) : null}
             {providerConsentPrompt.kind === "credential" ? (
-              <p>{t("ask.credentialProviderContextNote")}</p>
+              <p className="leading-relaxed text-muted-foreground">{t("ask.credentialProviderContextNote")}</p>
             ) : null}
             {providerConsentPrompt.sourceBaseUrl ? (
-              <p className="break-all text-xs">
+              <p className="break-all rounded bg-muted px-2 py-1 font-mono text-[11px] text-foreground">
                 {t("ask.providerConsentRoute", {
                   source: providerConsentPrompt.sourceBaseUrl,
                   target: providerConsentPrompt.targetBaseUrl,
                 })}
               </p>
             ) : (
-              <p className="break-all text-xs">
+              <p className="break-all rounded bg-muted px-2 py-1 font-mono text-[11px] text-foreground">
                 {t("ask.providerConsentUnknownSource", { target: providerConsentPrompt.targetBaseUrl })}
               </p>
             )}
-            <div className="flex flex-wrap gap-2">
-              <Button onClick={onContinueWithProvider} type="button">
+            <div className="flex flex-wrap gap-1.5 pt-0.5">
+              <Button size="xs" onClick={onContinueWithProvider} type="button">
                 {t("ask.continueWithCurrentProvider")}
               </Button>
               {providerConsentPrompt.kind === "thread" ? (
-                <Button onClick={onStartNewConversation} type="button" variant="outline">
+                <Button size="xs" onClick={onStartNewConversation} type="button" variant="outline">
                   {t("ask.startNewConversation")}
                 </Button>
               ) : null}
-              <Button onClick={onCancelProviderConsent} type="button" variant="ghost">
+              <Button size="xs" onClick={onCancelProviderConsent} type="button" variant="ghost">
                 {t("ask.cancelProviderConsent")}
               </Button>
             </div>
           </AlertDescription>
         </Alert>
       ) : null}
+
       <AskAiPanel
         question={question}
         answer={answer}

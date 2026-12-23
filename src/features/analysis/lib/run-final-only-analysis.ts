@@ -8,6 +8,7 @@ import {
   type AnalysisPresetStrategy
 } from "@/features/analysis/lib/analysis-preset"
 import {
+  bindOpenAICompatibleClientToAiConsent,
   createOpenAICompatibleClient,
   type ProviderCredentialRequestGuard,
 } from "@/features/analysis/lib/openai-compatible-client"
@@ -40,7 +41,7 @@ export type FinalOnlyExecution = {
 export type RunFinalOnlyAnalysisOptions = {
   provider: ProviderConnectionInput
   transcript: {
-    videoId: string
+    videoId: string | null
     title?: string | null
     cues: TranscriptCue[]
     durationSec?: number | null
@@ -49,6 +50,8 @@ export type RunFinalOnlyAnalysisOptions = {
   budgetPolicy?: AnalysisBudgetPolicy
   client?: AnalysisClient
   credentialRequestGuard?: ProviderCredentialRequestGuard
+  /** Consent revision captured by the user action before asynchronous preparation. */
+  consentRevision?: string
   signal?: AbortSignal
   onProgress?: (event: AnalysisProgressEvent) => void
   /** Frozen Final input taken from an already validated resume checkpoint. */
@@ -88,9 +91,16 @@ export async function runFinalOnlyAnalysis(
   const budgetPolicy = options.budgetPolicy ?? DEFAULT_ANALYSIS_BUDGET_POLICY
   validateAnalysisBudgetPolicy(budgetPolicy)
   const preset = options.preset ?? DEFAULT_ANALYSIS_PRESET_STRATEGY
-  const client = options.client ?? createOpenAICompatibleClient(options.provider, {
-    credentialRequestGuard: options.credentialRequestGuard,
-  })
+  const client = options.client
+    ? bindOpenAICompatibleClientToAiConsent(
+        options.client as ReturnType<typeof createOpenAICompatibleClient>,
+        options.consentRevision,
+        options.credentialRequestGuard,
+      )
+    : createOpenAICompatibleClient(options.provider, {
+        credentialRequestGuard: options.credentialRequestGuard,
+        consentRevision: options.consentRevision,
+      })
   const { signal } = options
   throwIfAborted(signal)
 

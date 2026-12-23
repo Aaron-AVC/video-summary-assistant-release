@@ -39,67 +39,77 @@ export function SidePanelShell({
   settings,
 }: SidePanelShellProps) {
   const { t } = useI18n()
-  const tabLabels: Array<{ value: SidePanelTab; label: string }> = [
+  const primaryTabs: Array<{ value: SidePanelTab; label: string }> = [
     { value: "overview", label: t("side.overview") },
     { value: "transcript", label: t("side.transcript") },
     { value: "ask", label: t("side.ask") },
-    { value: "search", label: t("side.search") },
-    { value: "settings", label: t("side.settings") },
+    { value: "search", label: t("side.records") },
   ]
   return (
-    <div className="mx-auto flex w-full max-w-5xl min-w-0 flex-col gap-3">
-      {header}
-      {systemNotice}
-      {databaseStatus === "unavailable" || databaseStatus === "retrying" ? (
-        <div
-          role={databaseStatus === "retrying" ? "status" : "alert"}
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2">
-          <p className="min-w-0 flex-1 text-sm text-foreground">
-            {t("database.unavailable")}
-          </p>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={databaseStatus === "retrying"}
-            onClick={onDatabaseRetry}>
-            {t(databaseStatus === "retrying" ? "database.retrying" : "database.retry")}
-          </Button>
-        </div>
-      ) : null}
-      {taskBanner}
-      <Tabs
-        value={activeTab}
-        onValueChange={(value) => onTabChange(selectSidePanelTab(activeTab, value))}
-        className="min-w-0">
+    <Tabs
+      value={activeTab}
+      onValueChange={(value) => onTabChange(selectSidePanelTab(activeTab, value))}
+      className="mx-auto flex w-full max-w-3xl min-w-0 flex-col"
+    >
+      <div className="sticky top-0 z-30 -mx-3 border-b border-border bg-background/95 px-3 pt-2.5 backdrop-blur supports-[backdrop-filter]:bg-background/85 sm:-mx-4 sm:px-4">
+        {header}
         <TabsList
           aria-label={t("side.sections")}
-          className="grid h-auto w-full min-w-0 grid-cols-3 gap-1 rounded-lg p-1 min-[420px]:grid-cols-5">
-          {tabLabels.map((tab) => (
+          className="grid h-9 w-full min-w-0 grid-cols-4 rounded-none bg-transparent p-0"
+        >
+          {primaryTabs.map((tab) => (
             <TabsTrigger
               key={tab.value}
               value={tab.value}
-              className="min-h-10 min-w-0 px-2 text-xs min-[420px]:text-sm">
+              className="relative h-9 min-w-0 truncate rounded-none border-b-2 border-transparent bg-transparent px-1 text-xs font-medium text-muted-foreground shadow-none transition-colors hover:text-foreground data-[state=active]:border-foreground data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none sm:text-[13px]"
+            >
               {tab.label}
             </TabsTrigger>
           ))}
         </TabsList>
-        <TabsContent forceMount value="overview" className="mt-3 data-[state=inactive]:hidden">
+      </div>
+
+      <div className="flex min-w-0 flex-col gap-3 pt-3">
+        {systemNotice}
+        {databaseStatus === "unavailable" || databaseStatus === "retrying" ? (
+          <div
+            role={databaseStatus === "retrying" ? "status" : "alert"}
+            className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2">
+            <p className="min-w-0 flex-1 text-xs text-foreground">
+              {t("database.unavailable")}
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={databaseStatus === "retrying"}
+              onClick={onDatabaseRetry}>
+              {t(databaseStatus === "retrying" ? "database.retrying" : "database.retry")}
+            </Button>
+          </div>
+        ) : null}
+        {taskBanner}
+        <TabsContent forceMount value="overview" className="mt-0 data-[state=inactive]:hidden">
           {overview}
         </TabsContent>
-        <TabsContent forceMount value="transcript" className="mt-3 data-[state=inactive]:hidden">
+        <TabsContent forceMount value="transcript" className="mt-0 data-[state=inactive]:hidden">
           {transcript}
         </TabsContent>
-        <TabsContent forceMount value="ask" className="mt-3 data-[state=inactive]:hidden">
+        <TabsContent forceMount value="ask" className="mt-0 data-[state=inactive]:hidden">
           {ask}
         </TabsContent>
-        <TabsContent forceMount value="search" className="mt-3 data-[state=inactive]:hidden">
+        <TabsContent forceMount value="search" className="mt-0 data-[state=inactive]:hidden">
           {search}
         </TabsContent>
-        <TabsContent forceMount value="settings" className="mt-3 data-[state=inactive]:hidden">
+        <TabsContent
+          forceMount
+          value="settings"
+          aria-label={t("side.settings")}
+          className="mt-0 data-[state=inactive]:hidden"
+        >
           {settings}
         </TabsContent>
-      </Tabs>
-    </div>
+      </div>
+    </Tabs>
   )
 }

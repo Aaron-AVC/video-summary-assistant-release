@@ -1,14 +1,18 @@
 import { validateAnalysisBudgetPolicy, type AnalysisBudgetPolicy } from "@/features/analysis/lib/analysis-budget"
 import type { AnalysisPresetStrategy } from "@/features/analysis/lib/analysis-preset"
+import { isDocumentAnalysisSource } from "./analysis-task-lifecycle"
+import { isDocumentKey } from "@/features/transcript/lib/document"
 import { VIDEO_ANALYSIS_SCHEMA_VERSION } from "@/features/analysis/lib/analysis-schema"
 import { OpenAICompatibleClientError } from "@/features/analysis/lib/openai-compatible-client"
 import type { AnalysisPrompt, EvidenceSummary } from "@/features/analysis/lib/prompts"
+import { getTranscriptBounds } from "./transcript-time"
 import type { DestructiveMutation } from "@/features/history/lib/destructive-operation-coordinator"
 import type { VideoInfo } from "@/features/platform/types"
 import type { TranscriptCue } from "@/features/transcript/lib/transcript-schema"
 import {
   canonicalJson,
   computeTranscriptFingerprint,
+  isLocalSourceId,
   normalizeCacheBaseUrl,
   sha256Hex,
 } from "@/lib/persistence/cache-identity"
@@ -29,7 +33,7 @@ export type FinalCheckpointMapPlanItem = {
 
 export type FinalCheckpointExecution = {
   strategy: "single-pass" | "map-reduce"
-  videoId: string
+  videoId: string | null
   initialChunkCount: number
   reductionLevels: number
   mapPlan: FinalCheckpointMapPlanItem[]
@@ -41,11 +45,12 @@ export type FinalCheckpointExecution = {
 
 export type FinalCheckpointContext = {
   source: {
+    localSourceId?: string
     taskId: string
     workspaceEpoch: number
-    sourceTabId: number
-    platform: VideoInfo["platform"]
-    videoId: string
+    sourceTabId: number | null
+    platform: VideoInfo["platform"] | null
+    videoId: string | null
     partId: string | null
     contentKey: string
     title: string
@@ -69,18 +74,20 @@ export type FinalCheckpointContext = {
 }
 
 export type FinalCheckpointCandidateInput = {
+  regeneration?: boolean
   context: FinalCheckpointContext
   execution: FinalCheckpointExecution
 }
 
 export type FinalCheckpointIdentity = {
+  localSourceId?: string
   checkpointVersion: number
   generation: number
   sourceTaskId: string
   workspaceEpoch: number
-  sourceTabId: number
-  platform: VideoInfo["platform"]
-  videoId: string
+  sourceTabId: number | null
+  platform: VideoInfo["platform"] | null
+  videoId: string | null
   partId: string | null
   contentKey: string
   title: string
@@ -123,6 +130,7 @@ export type FinalCheckpointRecord = {
 }
 
 export type FinalCheckpointMetadata = {
+  regeneration?: boolean
   state: "empty" | "candidate" | "available" | "leased"
   generation: number
   createdAt: number | null
@@ -147,14 +155,8 @@ export type FinalCheckpointAcquisition =
   | { kind: "unavailable" | "lease-unavailable" | "expired" | "identity-mismatch" | "integrity-failed" | "invalidated" | "destroyed" | "execution-superseded" }
 
 /**
- * A resume always runs under a new `AnalysisTaskController` task id and may have
- * advanced the workspace epoch since the checkpoint was created.
- *
- * The checkpoint's own identity stays immutable and authoritative for the data
- * it protects. Only these two execution-scoped fields are substituted with the
- * original source values for the purpose of comparison; every other identity
- * field is still compared strictly, so a resume can never borrow a checkpoint
- * from a different video, part, transcript, provider configuration or plan.
+ * Fields eligible for normalization. All resumes run under a new task id.
+ * Only video resumes may also advance the workspace epoch.
  */
 export const RESUME_EXECUTION_IDENTITY_FIELDS = ["taskId", "workspaceEpoch"] as const
 
@@ -197,6 +199,7 @@ export type FinalResumeCheckpointController = {
 type Digest = (value: string) => Promise<string>
 
 type Entry = {
+  regeneration: boolean
   record: FinalCheckpointRecord
   context: FinalCheckpointContext
   state: "candidate" | "available" | "leased"
@@ -286,10 +289,8 @@ function validateMapAgainstCues(
     if (!Number.isInteger(chunk.cueStartIndex) || !Number.isInteger(chunk.cueEndIndex)) return false
     if (chunk.cueStartIndex !== nextCueIndex || chunk.cueEndIndex <= chunk.cueStartIndex) return false
     if (chunk.cueEndIndex > cues.length) return false
-    const chunkCues = cues.slice(chunk.cueStartIndex, chunk.cueEndIndex)
-    const firstCue = chunkCues[0]!
-    const lastCue = chunkCues.at(-1)!
-    if (chunk.startSec !== firstCue.startSec || chunk.endSec !== lastCue.endSec) return false
+    const bounds = getTranscriptBounds(cues.slice(chunk.cueStartIndex, chunk.cueEndIndex))
+    if (chunk.startSec !== bounds.startSec || chunk.endSec !== bounds.endSec) return false
     nextCueIndex = chunk.cueEndIndex
   }
   return nextCueIndex === cues.length
@@ -329,9 +330,15 @@ async function validateCandidateInput(input: FinalCheckpointCandidateInput): Pro
     if (context.schemaVersion !== VIDEO_ANALYSIS_SCHEMA_VERSION) return false
     if (context.planningVersion !== FINAL_CHECKPOINT_PLANNING_VERSION) return false
     if (!isNonEmptyString(context.source.taskId) || !Number.isInteger(context.source.workspaceEpoch)) return false
-    if (context.source.workspaceEpoch < 0 || !Number.isInteger(context.source.sourceTabId)) return false
-    if (context.source.sourceTabId < 0) return false
-    if (!isNonEmptyString(context.source.videoId) || context.source.videoId !== execution.videoId) return false
+    if (context.source.localSourceId !== undefined && !isLocalSourceId(context.source.localSourceId)) return false
+    if (context.source.workspaceEpoch < 0 || context.source.videoId !== execution.videoId) return false
+    if (isDocumentKey(context.source.contentKey)) {
+      if (!isDocumentAnalysisSource(context.source)) return false
+    } else {
+      const { sourceTabId, videoId, platform } = context.source
+      if (sourceTabId === null || !Number.isInteger(sourceTabId) || sourceTabId < 0) return false
+      if (platform === null || !isNonEmptyString(videoId)) return false
+    }
     if (!isNonEmptyString(context.source.contentKey) || typeof context.source.title !== "string") return false
     if (context.source.partId !== null && !isNonEmptyString(context.source.partId)) return false
     if (context.source.durationSec !== null && !isValidTime(context.source.durationSec)) return false
@@ -408,6 +415,7 @@ async function buildIdentity(
     checkpointVersion: FINAL_CHECKPOINT_VERSION,
     generation,
     sourceTaskId: context.source.taskId,
+    ...(context.source.localSourceId ? { localSourceId: context.source.localSourceId } : {}),
     workspaceEpoch: context.source.workspaceEpoch,
     sourceTabId: context.source.sourceTabId,
     platform: context.source.platform,
@@ -525,11 +533,8 @@ function sanitizeReason(reason: string): string {
 /**
  * Builds the context actually compared during a resume.
  *
- * A resume necessarily runs under a new task id (and possibly a new workspace
- * epoch), so those two execution-scoped fields are taken from the checkpoint's
- * immutable source identity. Every other field keeps the *live* value, which is
- * what still enforces exact video, part, transcript, provider, preset, budget
- * and plan matching.
+ * A document's epoch identifies the open instance. Closing and reopening the
+ * same document must invalidate the checkpoint even if the cues are unchanged.
  */
 export function buildResumeComparisonContext(
   context: FinalCheckpointContext,
@@ -540,7 +545,7 @@ export function buildResumeComparisonContext(
     source: {
       ...context.source,
       taskId: identity.sourceTaskId,
-      workspaceEpoch: identity.workspaceEpoch,
+      workspaceEpoch: isDocumentKey(context.source.contentKey) ? context.source.workspaceEpoch : identity.workspaceEpoch,
     },
   }
 }
@@ -652,7 +657,7 @@ export function createFinalResumeCheckpointController(options: {
         }
         // F-01: compare the context the caller just supplied, never the context
         // captured at acquisition time. A resume lease additionally substitutes
-        // only its two execution-scoped fields (task id and workspace epoch)
+        // only its execution-scoped fields (task id and, for videos, epoch)
         // with the checkpoint's immutable source values; a plain acquire lease
         // is compared byte-for-byte with no normalization at all.
         let valid = false
@@ -704,6 +709,7 @@ export function createFinalResumeCheckpointController(options: {
       if (destroyed) return null
       invalidate("candidate-replaced")
       const candidateGeneration = generation
+      const regeneration = input.regeneration === true
       invalidationReason = null
       let context: FinalCheckpointContext
       let execution: FinalCheckpointExecution
@@ -718,6 +724,7 @@ export function createFinalResumeCheckpointController(options: {
       const record = await sealRecord(context, execution, candidateGeneration, now(), digest)
       if (destroyed || generation !== candidateGeneration || entry !== null) return null
       const candidateEntry: Entry = {
+        regeneration,
         record,
         context,
         state: "candidate",
@@ -806,6 +813,7 @@ export function createFinalResumeCheckpointController(options: {
       }
       return {
         state: entry.state,
+        ...(entry.regeneration ? { regeneration: true } : {}),
         generation,
         createdAt: entry.record.createdAt,
         expiresAt: entry.record.expiresAt,
@@ -821,6 +829,8 @@ export function createFinalResumeCheckpointController(options: {
       if (mutation.type === "delete-video-data" && mutation.contentKey !== entry.record.identity.contentKey) {
         return false
       }
+      if (mutation.type === "delete-local-source" && (mutation.contentKey !== entry.record.identity.contentKey
+        || mutation.localSourceId !== entry.record.identity.localSourceId)) return false
       invalidate(`mutation:${mutation.type}`)
       return true
     },

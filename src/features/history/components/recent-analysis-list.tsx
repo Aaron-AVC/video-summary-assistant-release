@@ -4,13 +4,6 @@ import type { KeyboardEvent } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle
-} from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -54,7 +47,8 @@ type RecentAnalysisListProps = {
   emptyMatchMessage?: string
   loadError?: string | null
   onRetry?: () => void
-  scrollHeightClassName?: string
+  scrollHeightClassName?: string | null
+  showDescription?: boolean
 }
 
 export function RecentAnalysisList({
@@ -71,7 +65,8 @@ export function RecentAnalysisList({
   emptyMatchMessage,
   loadError = null,
   onRetry,
-  scrollHeightClassName = "h-[20rem]"
+  scrollHeightClassName = null,
+  showDescription = true,
 }: RecentAnalysisListProps) {
   const { t, locale } = useI18n()
   const resolvedSearchPlaceholder = searchPlaceholder ?? t("history.search")
@@ -94,165 +89,184 @@ export function RecentAnalysisList({
     })
   }, [items, normalizedQuery])
 
-  return (
-    <Card className="border-border/70 bg-card/95 shadow-lg shadow-primary/5">
-      <CardHeader>
-          <CardTitle className="text-lg">{t("history.recent")}</CardTitle>
-        <CardDescription>
-          {t("history.description")}
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        {loadError ? (
-          <div
-            role="alert"
-            className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2">
-            <p className="text-sm text-foreground">{loadError}</p>
-            {onRetry ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={isLoading}
-                onClick={onRetry}>
-                {t("history.retry")}
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-        {searchable && items.length > 0 ? (
-          <div className="relative mb-3">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder={resolvedSearchPlaceholder}
-              aria-label={t("history.search")}
-              className="pl-9"
-            />
-          </div>
-        ) : null}
-        {isLoading ? (
-          <div className="space-y-3">
-            <Skeleton className="h-20 w-full rounded-2xl" />
-            <Skeleton className="h-20 w-full rounded-2xl" />
-            <Skeleton className="h-20 w-[90%] rounded-2xl" />
-          </div>
-        ) : items.length === 0 && loadError ? null : items.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-border/70 bg-background/60 p-4 text-sm text-muted-foreground">
-            {t("history.empty")}
-          </div>
-        ) : filteredItems.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-border/70 bg-background/60 p-4 text-sm text-muted-foreground">
-            {resolvedEmptyMatchMessage}
-          </div>
-        ) : (
-          <ScrollArea className={scrollHeightClassName}>
-            <div className="space-y-3">
-              {filteredItems.map((item) => {
-                const isActive = item.analysisRunId
-                  ? item.analysisRunId === activeAnalysisRunId
-                  : item.videoId === activeVideoId
+  const listBody = (
+    <div className="divide-y divide-border/70 rounded-lg border border-border bg-card">
+      {filteredItems.map((item) => {
+        const isActive = item.analysisRunId
+          ? item.analysisRunId === activeAnalysisRunId
+          : item.videoId === activeVideoId
 
-                return (
-                  <div
-                    key={item.analysisRunId ?? item.contentKey ?? item.videoId}
-                    onClick={() => onSelect(item.videoId, item.contentKey, item.analysisRunId)}
-                    onKeyDown={(event) => handleHistoryCardKeyDown(
-                      event,
-                      () => void onSelect(item.videoId, item.contentKey, item.analysisRunId),
-                    )}
-                    role="button"
-                    tabIndex={0}
-                    className={cn(
-                      "w-full rounded-2xl border p-4 text-left transition-colors",
-                      isActive
-                        ? "border-primary/50 bg-primary/10"
-                        : "border-border/70 bg-background/80 hover:bg-accent/50"
-                    )}>
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="space-y-1">
-                        <p className="line-clamp-2 text-sm font-semibold text-foreground">{item.title}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {item.channelTitle ?? t("history.unknownChannel")}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Badge variant="secondary" className="rounded-full px-3 py-1">
-                          {item.status
-                            ? translateHistoryStatus(item.status, t)
-                            : t("history.saved")}
-                        </Badge>
-                        {(item.analysisRunId && onDeleteAnalysis) || (item.contentKey && onDeleteVideo) ? (
-                          <details className="relative" onClick={(event) => event.stopPropagation()}>
-                            <summary
-                              className="flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
-                              aria-label={t("common.open")}>
-                              <MoreVertical className="h-4 w-4" />
-                            </summary>
-                            <div className="absolute right-0 z-10 mt-1 min-w-48 rounded-xl border border-border bg-popover p-1 shadow-xl">
-                              {item.analysisRunId && onDeleteAnalysis ? (
-                                <button
-                                  type="button"
-                                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-destructive hover:bg-destructive/10"
-                                  onClick={() => void onDeleteAnalysis(item)}>
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                  {t("history.deleteAnalysis")}
-                                </button>
-                              ) : null}
-                              {item.contentKey && onDeleteVideo ? (
-                                <button
-                                  type="button"
-                                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-destructive hover:bg-destructive/10"
-                                  onClick={() => void onDeleteVideo(item)}>
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                  {t("history.deleteVideo")}
-                                </button>
-                              ) : null}
-                            </div>
-                          </details>
-                        ) : null}
-                      </div>
+        return (
+          <div
+            key={item.analysisRunId ?? item.contentKey ?? item.videoId}
+            onClick={() => onSelect(item.videoId, item.contentKey, item.analysisRunId)}
+            onKeyDown={(event) => handleHistoryCardKeyDown(
+              event,
+              () => void onSelect(item.videoId, item.contentKey, item.analysisRunId),
+            )}
+            role="button"
+            tabIndex={0}
+            className={cn(
+              "w-full min-w-0 px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              isActive
+                ? "bg-accent"
+                : "hover:bg-accent/50",
+            )}
+          >
+            <div className="flex min-w-0 items-start justify-between gap-2">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="line-clamp-2 text-[13px] font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
+                  {item.title}
+                </p>
+                <p className="truncate text-[11px] text-muted-foreground">
+                  {item.channelTitle ?? t("history.unknownChannel")}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <Badge variant="secondary" className="text-[11px]">
+                  {item.status
+                    ? translateHistoryStatus(item.status, t)
+                    : t("history.saved")}
+                </Badge>
+                {(item.analysisRunId && onDeleteAnalysis) || (item.contentKey && onDeleteVideo) ? (
+                  <details className="relative" onClick={(event) => event.stopPropagation()}>
+                    <summary
+                      className="flex h-7 w-7 cursor-pointer list-none items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                      aria-label={t("common.open")}
+                    >
+                      <MoreVertical className="h-3.5 w-3.5" aria-hidden />
+                    </summary>
+                    <div className="absolute right-0 z-20 mt-1 min-w-44 rounded-lg border border-border bg-popover p-1 shadow-lg">
+                      {item.analysisRunId && onDeleteAnalysis ? (
+                        <button
+                          type="button"
+                          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
+                          onClick={() => void onDeleteAnalysis(item)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                          {t("history.deleteAnalysis")}
+                        </button>
+                      ) : null}
+                      {item.contentKey && onDeleteVideo ? (
+                        <button
+                          type="button"
+                          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
+                          onClick={() => void onDeleteVideo(item)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                          {t("history.deleteVideo")}
+                        </button>
+                      ) : null}
                     </div>
-                    <div className="mt-3 flex items-center justify-between gap-3 text-xs text-muted-foreground">
-                      <span className="flex items-center gap-1">
-                        <Clock3 className="h-3.5 w-3.5" />
-                        {new Date(item.updatedAt).toLocaleString(locale)}
-                      </span>
-                      <span className="flex items-center gap-1 text-sm font-medium text-primary">
-                        <FolderOpen className="h-4 w-4" />
-                        {t("history.open")}
-                      </span>
-                    </div>
-                  </div>
-                )
-              })}
+                  </details>
+                ) : null}
+              </div>
             </div>
-          </ScrollArea>
-        )}
-        <div className="mt-4 flex items-center justify-between gap-2">
-          {onOpenFullHistory ? (
+            <div className="mt-1.5 flex min-w-0 items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span className="flex min-w-0 items-center gap-1 truncate">
+                <Clock3 className="h-3 w-3 shrink-0" aria-hidden />
+                <span className="truncate">{new Date(item.updatedAt).toLocaleString(locale)}</span>
+              </span>
+              <span className="flex shrink-0 items-center gap-1 font-medium text-foreground">
+                <FolderOpen className="h-3 w-3" aria-hidden />
+                {t("history.open")}
+              </span>
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+
+  return (
+    <section className="min-w-0 space-y-2.5">
+      <div className="flex min-w-0 items-baseline justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            {t("history.recent")}
+          </h3>
+          {showDescription ? (
+            <p className="text-xs text-muted-foreground">
+              {t("history.description")}
+            </p>
+          ) : null}
+        </div>
+        <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+          {normalizedQuery
+            ? t("history.searchCount", { count: filteredItems.length })
+            : `${items.length} ${t("history.saved")}`}
+        </span>
+      </div>
+
+      {loadError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2"
+        >
+          <p className="min-w-0 flex-1 text-xs text-foreground">{loadError}</p>
+          {onRetry ? (
             <Button
+              type="button"
               variant="outline"
-              size="sm"
-              onClick={onOpenFullHistory}
-              className="gap-2"
-              aria-label={t("history.openFull")}>
-              <History className="h-3.5 w-3.5" />
-              {t("history.openFull")}
+              size="xs"
+              disabled={isLoading}
+              onClick={onRetry}
+            >
+              {t("history.retry")}
             </Button>
-          ) : (
-            <span />
-          )}
-          <Button variant="ghost" size="sm" disabled={items.length === 0}>
-            {normalizedQuery
-              ? t("history.searchCount", { count: filteredItems.length })
-              : `${items.length} ${t("history.saved")}`}
+          ) : null}
+        </div>
+      ) : null}
+
+      {searchable && items.length > 0 ? (
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder={resolvedSearchPlaceholder}
+            aria-label={t("history.search")}
+            className="h-8 pl-8 text-xs"
+          />
+        </div>
+      ) : null}
+
+      {isLoading ? (
+        <div className="space-y-2">
+          <Skeleton className="h-14 w-full rounded-md" />
+          <Skeleton className="h-14 w-full rounded-md" />
+          <Skeleton className="h-14 w-[90%] rounded-md" />
+        </div>
+      ) : items.length === 0 && loadError ? null : items.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-border bg-card px-3 py-4 text-xs text-muted-foreground">
+          {t("history.empty")}
+        </div>
+      ) : filteredItems.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-border bg-card px-3 py-4 text-xs text-muted-foreground">
+          {resolvedEmptyMatchMessage}
+        </div>
+      ) : scrollHeightClassName ? (
+        <ScrollArea className={scrollHeightClassName}>{listBody}</ScrollArea>
+      ) : (
+        listBody
+      )}
+
+      {onOpenFullHistory ? (
+        <div className="flex items-center justify-start pt-0.5">
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={onOpenFullHistory}
+            className="gap-1.5"
+            aria-label={t("history.openFull")}
+          >
+            <History className="h-3.5 w-3.5" aria-hidden />
+            {t("history.openFull")}
           </Button>
         </div>
-      </CardContent>
-    </Card>
+      ) : null}
+    </section>
   )
 }
 

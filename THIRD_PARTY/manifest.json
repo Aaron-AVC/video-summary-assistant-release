@@ -1,0 +1,623 @@
+{
+  "product": "Video Summary Assistant",
+  "version": "1.2.0",
+  "internalVersion": "2026.12.16",
+  "packages": [
+    {
+      "name": "@floating-ui/core",
+      "version": "1.7.5",
+      "texts": [
+        "0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce"
+      ]
+    },
+    {
+      "name": "@floating-ui/dom",
+      "version": "1.7.6",
+      "texts": [
+        "0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce"
+      ]
+    },
+    {
+      "name": "@floating-ui/react-dom",
+      "version": "2.1.8",
+      "texts": [
+        "0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce"
+      ]
+    },
+    {
+      "name": "@floating-ui/utils",
+      "version": "0.2.11",
+      "texts": [
+        "0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce"
+      ]
+    },
+    {
+      "name": "@parcel/packager-js",
+      "version": "2.9.3",
+      "texts": [
+        "5cfba9d5711264d45a2431a53c79f597cef12720cc7c764db2602daa92d0bd2a"
+      ]
+    },
+    {
+      "name": "@parcel/transformer-js",
+      "version": "2.9.3",
+      "texts": [
+        "5cfba9d5711264d45a2431a53c79f597cef12720cc7c764db2602daa92d0bd2a"
+      ]
+    },
+    {
+      "name": "@plasmohq/parcel-runtime",
+      "version": "0.25.2",
+      "texts": [
+        "2289170d75e6cc94e97988f5eab52752a09f10bd97c41f6d6fcab93dbcc06a3b"
+      ]
+    },
+    {
+      "name": "@radix-ui/number",
+      "version": "1.1.1",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/primitive",
+      "version": "1.1.3",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-arrow",
+      "version": "1.1.7",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-collection",
+      "version": "1.1.7",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-compose-refs",
+      "version": "1.1.2",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-context",
+      "version": "1.1.2",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-direction",
+      "version": "1.1.1",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-dialog",
+      "version": "1.1.15",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-dismissable-layer",
+      "version": "1.1.11",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-focus-guards",
+      "version": "1.1.3",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-focus-scope",
+      "version": "1.1.7",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-id",
+      "version": "1.1.1",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-label",
+      "version": "2.1.8",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-popper",
+      "version": "1.2.8",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-portal",
+      "version": "1.1.9",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-presence",
+      "version": "1.1.5",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-primitive",
+      "version": "2.1.3",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-primitive",
+      "version": "2.1.4",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-roving-focus",
+      "version": "1.1.11",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-scroll-area",
+      "version": "1.2.10",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-select",
+      "version": "2.2.6",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-separator",
+      "version": "1.1.8",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-slot",
+      "version": "1.2.3",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-slot",
+      "version": "1.2.4",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-switch",
+      "version": "1.2.6",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-tabs",
+      "version": "1.1.13",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-toggle",
+      "version": "1.1.10",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-toggle-group",
+      "version": "1.1.11",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-tooltip",
+      "version": "1.2.8",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-use-callback-ref",
+      "version": "1.1.1",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-use-controllable-state",
+      "version": "1.2.2",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-use-effect-event",
+      "version": "0.0.2",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-use-escape-keydown",
+      "version": "1.1.1",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-use-layout-effect",
+      "version": "1.1.1",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-use-previous",
+      "version": "1.1.1",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-use-size",
+      "version": "1.1.1",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "@radix-ui/react-visually-hidden",
+      "version": "1.2.3",
+      "texts": [
+        "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138"
+      ]
+    },
+    {
+      "name": "aria-hidden",
+      "version": "1.2.6",
+      "texts": [
+        "30f0cfddf483d1128e3610205020f2041a6c5e837aa999e0aa82e5576187d4a9"
+      ]
+    },
+    {
+      "name": "class-variance-authority",
+      "version": "0.7.1",
+      "texts": [
+        "0ccbf956cffc8dcf515809433cb5242ee67c94513d46e48c261d68d0880de406"
+      ]
+    },
+    {
+      "name": "clsx",
+      "version": "2.1.1",
+      "texts": [
+        "9a9edad7baae52622bddf3c15b2ef8a33d2c89f2d25408ad13e8a7481c6b0c97"
+      ]
+    },
+    {
+      "name": "dexie",
+      "version": "4.3.0",
+      "texts": [
+        "6176d2e8a3fd8a881828a1a27bbcc5a9e03a75f437ce3c4ddbedd94fdac475c1",
+        "cb5e8e7e5f4a3988e1063c142c60dc2df75605f4c46515e776e3aca6df976e14"
+      ]
+    },
+    {
+      "name": "get-nonce",
+      "version": "1.0.1",
+      "texts": [
+        "acf3b087b348d2f2e731b9d4131af185aad694c1204ce14a46909483fd42da05"
+      ]
+    },
+    {
+      "name": "lucide-react",
+      "version": "0.462.0",
+      "texts": [
+        "1e7290b35280a048667bbf0ebabac1c7fd52a75300e8b2946ac165715997f2bc",
+        "afcab584f9ecaf796069d8b3cd2a02e3135d89743a2cf17def2e7935dad91e5d"
+      ]
+    },
+    {
+      "name": "plasmo",
+      "version": "0.90.5",
+      "texts": [
+        "2289170d75e6cc94e97988f5eab52752a09f10bd97c41f6d6fcab93dbcc06a3b"
+      ]
+    },
+    {
+      "name": "react",
+      "version": "18.3.1",
+      "texts": [
+        "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85"
+      ]
+    },
+    {
+      "name": "react-dom",
+      "version": "18.3.1",
+      "texts": [
+        "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85"
+      ]
+    },
+    {
+      "name": "react-remove-scroll",
+      "version": "2.7.2",
+      "texts": [
+        "30f0cfddf483d1128e3610205020f2041a6c5e837aa999e0aa82e5576187d4a9"
+      ]
+    },
+    {
+      "name": "react-remove-scroll-bar",
+      "version": "2.3.7",
+      "texts": [
+        "a79aae0c0f21990d9d963bb3c5a79cdcea9a46f8523ba55c58d7fe776b6ebc84"
+      ]
+    },
+    {
+      "name": "react-style-singleton",
+      "version": "2.2.3",
+      "texts": [
+        "30f0cfddf483d1128e3610205020f2041a6c5e837aa999e0aa82e5576187d4a9"
+      ]
+    },
+    {
+      "name": "scheduler",
+      "version": "0.23.2",
+      "texts": [
+        "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85"
+      ]
+    },
+    {
+      "name": "sonner",
+      "version": "2.0.7",
+      "texts": [
+        "da9201378c36ffd81f51ad0b305f3f0981e90bc558789210ad65d1161eec3b7d"
+      ]
+    },
+    {
+      "name": "tailwind-merge",
+      "version": "2.6.1",
+      "texts": [
+        "d4c70c7ce38cea8778f0aed3fc0bef0a9dbd27f13bd8b6773cbd6d37941971e5"
+      ]
+    },
+    {
+      "name": "tailwindcss",
+      "version": "3.4.19",
+      "texts": [
+        "3687447039151857a6ba378db062172c7f33d4aa70a615c87a43a9c50e990485",
+        "60e0b68c0f35c078eef3a5d29419d0b03ff84ec1df9c3f9d6e39a519a5ae7985",
+        "c15f7afc9058d8a9995c2922a4c5812ac16a17647b2eb84014bb2fccada131c9"
+      ]
+    },
+    {
+      "name": "tailwindcss-animate",
+      "version": "1.0.7",
+      "texts": [
+        "d06945a5d85f4f6062393af30ad07d8afd1efa190c46cea6819b85c11764c7cd"
+      ]
+    },
+    {
+      "name": "tslib",
+      "version": "2.8.1",
+      "texts": [
+        "210b19e543130388c68654b7497e967119ce17145f66ab7d85688fbd70f08751"
+      ]
+    },
+    {
+      "name": "use-callback-ref",
+      "version": "1.3.3",
+      "texts": [
+        "30f0cfddf483d1128e3610205020f2041a6c5e837aa999e0aa82e5576187d4a9"
+      ]
+    },
+    {
+      "name": "use-sidecar",
+      "version": "1.1.3",
+      "texts": [
+        "30f0cfddf483d1128e3610205020f2041a6c5e837aa999e0aa82e5576187d4a9"
+      ]
+    },
+    {
+      "name": "zod",
+      "version": "4.6.7",
+      "texts": [
+        "3f1189b28e3866e0d979968d466b78f813f76827cfdca1fbb124cc0a5c8841f8"
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "THIRD_PARTY/LICENSES/0ccbf956cffc8dcf515809433cb5242ee67c94513d46e48c261d68d0880de406/LICENSE",
+      "sha256": "0ccbf956cffc8dcf515809433cb5242ee67c94513d46e48c261d68d0880de406",
+      "byteLength": 10753
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce/LICENSE",
+      "sha256": "0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce",
+      "byteLength": 1089
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138/LICENSE",
+      "sha256": "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138",
+      "byteLength": 1063
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/1564074e13439397221ffd522e2e504d56561994a23d371aa5e3ad43e4f5423f/LICENSE",
+      "sha256": "1564074e13439397221ffd522e2e504d56561994a23d371aa5e3ad43e4f5423f",
+      "byteLength": 1063
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/1e7290b35280a048667bbf0ebabac1c7fd52a75300e8b2946ac165715997f2bc/LICENSE",
+      "sha256": "1e7290b35280a048667bbf0ebabac1c7fd52a75300e8b2946ac165715997f2bc",
+      "byteLength": 880
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/210b19e543130388c68654b7497e967119ce17145f66ab7d85688fbd70f08751/LICENSE",
+      "sha256": "210b19e543130388c68654b7497e967119ce17145f66ab7d85688fbd70f08751",
+      "byteLength": 655
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/2289170d75e6cc94e97988f5eab52752a09f10bd97c41f6d6fcab93dbcc06a3b/LICENSE",
+      "sha256": "2289170d75e6cc94e97988f5eab52752a09f10bd97c41f6d6fcab93dbcc06a3b",
+      "byteLength": 1139
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/30f0cfddf483d1128e3610205020f2041a6c5e837aa999e0aa82e5576187d4a9/LICENSE",
+      "sha256": "30f0cfddf483d1128e3610205020f2041a6c5e837aa999e0aa82e5576187d4a9",
+      "byteLength": 1071
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/3687447039151857a6ba378db062172c7f33d4aa70a615c87a43a9c50e990485/LICENSE",
+      "sha256": "3687447039151857a6ba378db062172c7f33d4aa70a615c87a43a9c50e990485",
+      "byteLength": 1074
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/3f1189b28e3866e0d979968d466b78f813f76827cfdca1fbb124cc0a5c8841f8/LICENSE",
+      "sha256": "3f1189b28e3866e0d979968d466b78f813f76827cfdca1fbb124cc0a5c8841f8",
+      "byteLength": 1072
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85/LICENSE",
+      "sha256": "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85",
+      "byteLength": 1086
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/5cfba9d5711264d45a2431a53c79f597cef12720cc7c764db2602daa92d0bd2a/LICENSE",
+      "sha256": "5cfba9d5711264d45a2431a53c79f597cef12720cc7c764db2602daa92d0bd2a",
+      "byteLength": 1077
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/60e0b68c0f35c078eef3a5d29419d0b03ff84ec1df9c3f9d6e39a519a5ae7985/LICENSE",
+      "sha256": "60e0b68c0f35c078eef3a5d29419d0b03ff84ec1df9c3f9d6e39a519a5ae7985",
+      "byteLength": 1071
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/9a9edad7baae52622bddf3c15b2ef8a33d2c89f2d25408ad13e8a7481c6b0c97/LICENSE",
+      "sha256": "9a9edad7baae52622bddf3c15b2ef8a33d2c89f2d25408ad13e8a7481c6b0c97",
+      "byteLength": 1104
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/a6051897936080c684f88c52dfb2283d106e96d7aa4eccb93dc975a27d9383c4/LICENSE",
+      "sha256": "a6051897936080c684f88c52dfb2283d106e96d7aa4eccb93dc975a27d9383c4",
+      "byteLength": 1072
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/a79aae0c0f21990d9d963bb3c5a79cdcea9a46f8523ba55c58d7fe776b6ebc84/LICENSE",
+      "sha256": "a79aae0c0f21990d9d963bb3c5a79cdcea9a46f8523ba55c58d7fe776b6ebc84",
+      "byteLength": 1093
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/acf3b087b348d2f2e731b9d4131af185aad694c1204ce14a46909483fd42da05/LICENSE",
+      "sha256": "acf3b087b348d2f2e731b9d4131af185aad694c1204ce14a46909483fd42da05",
+      "byteLength": 1071
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/afcab584f9ecaf796069d8b3cd2a02e3135d89743a2cf17def2e7935dad91e5d/LICENSE",
+      "sha256": "afcab584f9ecaf796069d8b3cd2a02e3135d89743a2cf17def2e7935dad91e5d",
+      "byteLength": 1081
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/c15f7afc9058d8a9995c2922a4c5812ac16a17647b2eb84014bb2fccada131c9/LICENSE",
+      "sha256": "c15f7afc9058d8a9995c2922a4c5812ac16a17647b2eb84014bb2fccada131c9",
+      "byteLength": 1226
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/cb5e8e7e5f4a3988e1063c142c60dc2df75605f4c46515e776e3aca6df976e14/LICENSE",
+      "sha256": "cb5e8e7e5f4a3988e1063c142c60dc2df75605f4c46515e776e3aca6df976e14",
+      "byteLength": 11325
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/d06945a5d85f4f6062393af30ad07d8afd1efa190c46cea6819b85c11764c7cd/LICENSE",
+      "sha256": "d06945a5d85f4f6062393af30ad07d8afd1efa190c46cea6819b85c11764c7cd",
+      "byteLength": 1067
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/d4c70c7ce38cea8778f0aed3fc0bef0a9dbd27f13bd8b6773cbd6d37941971e5/LICENSE",
+      "sha256": "d4c70c7ce38cea8778f0aed3fc0bef0a9dbd27f13bd8b6773cbd6d37941971e5",
+      "byteLength": 1070
+    },
+    {
+      "path": "THIRD_PARTY/LICENSES/da9201378c36ffd81f51ad0b305f3f0981e90bc558789210ad65d1161eec3b7d/LICENSE",
+      "sha256": "da9201378c36ffd81f51ad0b305f3f0981e90bc558789210ad65d1161eec3b7d",
+      "byteLength": 1070
+    },
+    {
+      "path": "THIRD_PARTY/NOTICES/6176d2e8a3fd8a881828a1a27bbcc5a9e03a75f437ce3c4ddbedd94fdac475c1/NOTICE",
+      "sha256": "6176d2e8a3fd8a881828a1a27bbcc5a9e03a75f437ce3c4ddbedd94fdac475c1",
+      "byteLength": 575
+    },
+    {
+      "path": "THIRD_PARTY/R205R/BBDown-Go/LICENSE",
+      "sha256": "cac59ccfb9584d7ca6cac734c724ee6f79eb7287b79fd098c08b2e14b0a36512",
+      "byteLength": 1120
+    },
+    {
+      "path": "THIRD_PARTY/R205R/BBDownT/LICENSE",
+      "sha256": "f6637611a16839b60ca4409deff10b0db7e8a5d3fe97a2b30d236e045ff9228a",
+      "byteLength": 1064
+    },
+    {
+      "path": "THIRD_PARTY/R205R/NOTICE.md",
+      "sha256": "37d44bd78519fa00f85ad511d7a5512266cdcde1f279f0d003e968a2537f1a3e",
+      "byteLength": 2059
+    },
+    {
+      "path": "THIRD_PARTY/R205R/SHA256SUMS.txt",
+      "sha256": "0e3dff2bd55ba1aa743a634cf12bdd14864d69c1370459eb4df277b9e282bfd2",
+      "byteLength": 511
+    },
+    {
+      "path": "THIRD_PARTY/R205R/bili-subtitle/LICENSE",
+      "sha256": "1a9a39778d15bed4aafa831ef1b00c9c4ccb9e62fcc7109f56d66880fdffd2db",
+      "byteLength": 1066
+    },
+    {
+      "path": "THIRD_PARTY/R205R/dsh-bilibili-pro/LICENSE",
+      "sha256": "7942b248adeaf809f2c1805718f35b66a27e96c39429b22fe7a5fdf9b885bdc4",
+      "byteLength": 1087
+    },
+    {
+      "path": "THIRD_PARTY_NOTICES.md",
+      "sha256": "ab5d1c913c1bc38376690f70ce024d284e2de1e862a8ea8ba22b7d19ec9406f6",
+      "byteLength": 11957
+    }
+  ]
+}

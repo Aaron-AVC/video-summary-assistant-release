@@ -1,4 +1,5 @@
 import type {
+  ActiveVideoContext,
   TranscriptSegment,
   VideoIdentity,
   VideoInfo,
@@ -11,8 +12,39 @@ import {
 
 export type TranscriptAcquisitionRequest = {
   video: VideoInfo
+  videoTarget?: import("@/lib/runtime/messages").VideoTarget
   sourceTabId?: number
   cachedPartIdFallback?: string | null
+}
+
+export function createManualTranscriptAcquisitionRequest(
+  context: ActiveVideoContext,
+  sourceTabId: number,
+): TranscriptAcquisitionRequest {
+  if (
+    !Number.isInteger(sourceTabId)
+    || sourceTabId < 0
+    || context.pageType !== "video"
+    || !context.isReady
+    || !context.platform
+    || !context.videoId
+    || !context.contentKey
+  ) {
+    throw new StaleTranscriptError()
+  }
+
+  return {
+    sourceTabId,
+    video: {
+      platform: context.platform,
+      videoId: context.videoId,
+      contentKey: context.contentKey,
+      ...(context.partId ? { partId: context.partId } : {}),
+      title: context.title ?? context.videoId,
+      author: context.author,
+      canonicalUrl: context.canonicalUrl ?? context.url,
+    },
+  }
 }
 
 export type TranscriptSessionSnapshot = {
@@ -29,6 +61,7 @@ export type CachedTranscriptCandidate = {
   language: string | null
   rawVtt: string | null
   sourceUrl: string | null
+  bilibiliResourceKey?: string
   cues: TranscriptSegment[]
 }
 
@@ -41,6 +74,7 @@ export type TranscriptAcquisitionOptions = {
   loadRemote: (input: {
     request: TranscriptAcquisitionRequest
     isCurrent: () => boolean
+    cachedTranscript?: import("@/features/platform/types").VideoTranscript
   }) => Promise<CurrentTranscriptResult>
 }
 
@@ -52,6 +86,32 @@ export async function acquireTranscript({
   readCached,
   loadRemote,
 }: TranscriptAcquisitionOptions): Promise<CurrentTranscriptResult> {
+  if (request.video.platform === "bilibili") {
+    const cached = forceReload ? null : await readCached(request.video.contentKey)
+    const candidate = cached?.bilibiliResourceKey && cached.cues.length > 0
+      ? {
+          segments: cached.cues,
+          language: cached.language,
+          source: "unknown" as const,
+          bilibiliResourceKey: cached.bilibiliResourceKey,
+        }
+      : undefined
+    const result = await loadRemote({ request, isCurrent, cachedTranscript: candidate })
+    if (!isCurrent()) throw new StaleTranscriptError()
+    if (candidate && candidate.bilibiliResourceKey === result.transcript.bilibiliResourceKey) {
+      return {
+        ...result,
+        transcript: {
+          ...result.transcript,
+          raw: cached?.rawVtt
+            ? { format: "vtt" as const, text: cached.rawVtt, sourceUrl: cached.sourceUrl }
+            : result.transcript.raw,
+        },
+      }
+    }
+    return result
+  }
+
   const sessionResult = session.identity?.contentKey === request.video.contentKey
     && session.segments.length > 0
     ? {

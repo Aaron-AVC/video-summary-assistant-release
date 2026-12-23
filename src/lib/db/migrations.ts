@@ -252,6 +252,46 @@ export const MIGRATION_BLOCKS: MigrationBlock[] = [
       qaMessages: "&id, threadId, sequence, [threadId+sequence], createdAt",
       knowledgeItems: "&id, contentKey, kind, analysisRunId, updatedAt, [contentKey+updatedAt], [contentKey+kind]"
     }
+  },
+  {
+    version: 7,
+    stores: {
+      providerConfigs: "id, name, updatedAt",
+      transcriptSnapshots: "id, videoId, updatedAt, [videoId+updatedAt], localSourceId",
+      analysisRuns: "id, videoId, status, updatedAt, [videoId+updatedAt], localSourceId, transcriptSnapshotId",
+      segmentSummaries: "id, analysisRunId, videoId, [videoId+startSec]",
+      recentVideos: "videoId, updatedAt, status",
+      videoRecords: "&contentKey, platform, videoId, updatedAt, [platform+updatedAt]",
+      transcriptCache: "id, contentKey, fingerprint, updatedAt, [contentKey+fingerprint], [contentKey+updatedAt]",
+      analysisCache: "&cacheKey, contentKey, transcriptFingerprint, providerProfileId, updatedAt, [contentKey+updatedAt]",
+      qaAnswers: "&cacheKey, contentKey, analysisRunId, question, updatedAt, [contentKey+updatedAt]",
+      qaThreads: "&id, contentKey, analysisRunId, updatedAt, [contentKey+updatedAt], [contentKey+analysisRunId]",
+      qaMessages: "&id, threadId, sequence, [threadId+sequence], createdAt",
+      knowledgeItems: "&id, contentKey, kind, analysisRunId, updatedAt, [contentKey+updatedAt], [contentKey+kind]",
+      localTranscripts: "&sourceId, ownerKey, &[ownerKey+fileSha256]",
+      transcriptSelections: "&ownerKey"
+    }
+  },
+  {
+    // IndexedDB builds the new keys without rewriting existing rows.
+    version: 8,
+    stores: {
+      providerConfigs: "id, name, updatedAt",
+      transcriptSnapshots: "id, videoId, updatedAt, [videoId+updatedAt], localSourceId",
+      analysisRuns: "id, videoId, status, updatedAt, [videoId+updatedAt], localSourceId, transcriptSnapshotId, [localSourceId+contentKey+updatedAt+id]",
+      segmentSummaries: "id, analysisRunId, videoId, [videoId+startSec]",
+      recentVideos: "videoId, updatedAt, status",
+      videoRecords: "&contentKey, platform, videoId, updatedAt, [platform+updatedAt]",
+      transcriptCache: "id, contentKey, fingerprint, updatedAt, [contentKey+fingerprint], [contentKey+updatedAt]",
+      analysisCache: "&cacheKey, contentKey, transcriptFingerprint, providerProfileId, updatedAt, [contentKey+updatedAt]",
+      qaAnswers: "&cacheKey, contentKey, analysisRunId, question, updatedAt, [contentKey+updatedAt]",
+      qaThreads: "&id, contentKey, analysisRunId, updatedAt, [contentKey+updatedAt], [contentKey+analysisRunId]",
+      qaMessages: "&id, threadId, sequence, [threadId+sequence], createdAt",
+      knowledgeItems: "&id, contentKey, kind, analysisRunId, updatedAt, [contentKey+updatedAt], [contentKey+kind]",
+      localTranscripts: "&sourceId, ownerKey, &[ownerKey+fileSha256], [fileSha256+ownerKey], [sourceId+ownerKey+createdAt+parserVersion], [ownerKey+sourceId+label+format], [ownerKey+sourceId+language]",
+      transcriptDeleteGenerations: "&scope",
+      transcriptSelections: "&ownerKey"
+    }
   }
 ]
 

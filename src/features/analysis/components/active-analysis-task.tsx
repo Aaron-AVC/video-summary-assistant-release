@@ -1,7 +1,6 @@
 import { Loader2, Square } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
-import { Card, CardContent } from "@/components/ui/card"
 import type { ActiveAnalysisTask } from "@/features/analysis/lib/analysis-task-controller"
 import { useI18n } from "@/lib/i18n/i18n-provider"
 import { getAnalysisTaskPresentation } from "@/sidepanel/lib/task-presentation"
@@ -29,28 +28,29 @@ export function ActiveAnalysisTaskBanner({ task, onCancel }: ActiveAnalysisTaskB
             : t(presentation.phaseLabelKey)
 
   return (
-    <Card className="border-amber-500/40 bg-amber-500/10">
-      <CardContent className="flex min-w-0 items-center justify-between gap-3 p-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <Loader2 className={`h-4 w-4 shrink-0 ${presentation.spinnerAnimated ? "animate-spin" : ""}`} />
-          <div className="min-w-0 text-xs">
-            <div className="font-medium [overflow-wrap:anywhere]">{t("task.activeAnalysis", { title: task.snapshot.title })}</div>
-            <div className="text-muted-foreground [overflow-wrap:anywhere]">
-              {progressLabel} · {task.snapshot.providerModel}
-            </div>
+    <div
+      className="flex min-w-0 items-center justify-between gap-2.5 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2"
+      data-testid="active-analysis-task"
+      data-task-phase={task.phase}>
+      <div className="flex min-w-0 items-center gap-2">
+        <Loader2 className={`h-3.5 w-3.5 shrink-0 text-warning ${presentation.spinnerAnimated ? "animate-spin" : ""}`} />
+        <div className="min-w-0 text-xs">
+          <div className="font-medium text-foreground [overflow-wrap:anywhere]">{t("task.activeAnalysis", { title: task.snapshot.title })}</div>
+          <div className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+            {progressLabel} · {task.snapshot.providerModel}
           </div>
         </div>
-        <Button
-          variant="destructive"
-          size="sm"
-          className="shrink-0 gap-2"
-          disabled={presentation.cancelDisabled}
-          onClick={onCancel}
-          aria-label={t("common.cancel")}>
-          <Square data-icon="inline-start" />
-          {t(presentation.cancelling ? "task.cancelling" : "common.cancel")}
-        </Button>
-      </CardContent>
-    </Card>
+      </div>
+      <Button
+        variant="destructive"
+        size="xs"
+        className="shrink-0 gap-1"
+        disabled={presentation.cancelDisabled}
+        onClick={onCancel}
+        aria-label={t("common.cancel")}>
+        <Square className="h-3 w-3" aria-hidden />
+        {t(presentation.cancelling ? "task.cancelling" : "common.cancel")}
+      </Button>
+    </div>
   )
 }

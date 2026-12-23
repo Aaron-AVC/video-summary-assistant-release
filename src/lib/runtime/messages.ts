@@ -10,7 +10,8 @@ import type {
   YouTubeLivePlayerState,
   YouTubeTimedtextCandidate,
 } from "@/features/platform/youtube/youtube-live-state"
-import { isAllowedBilibiliResourceUrl } from "@/features/platform/bilibili/bilibili-transport-policy"
+import { youtubeTerminalReason, type YouTubeTerminalReason } from "@/features/transcript/lib/transcript-schema"
+import { isAllowedBilibiliTransport } from "@/features/platform/bilibili/bilibili-transport-policy"
 import { MAX_TRANSCRIPT_CUES } from "@/lib/schemas/container-limits"
 
 export const RUNTIME_MESSAGE_NAMESPACE = "video-summary-assistant/runtime"
@@ -20,11 +21,15 @@ export const OPEN_SIDEPANEL = "open-sidepanel"
 export const ANALYZE_VIDEO = "analyze-video"
 export const JUMP_TO_TIMESTAMP = "jump-to-timestamp"
 export const FETCH_VIDEO_TRANSCRIPT = "fetch-video-transcript"
+export const CANCEL_VIDEO_TRANSCRIPT = "cancel-video-transcript"
+export const GET_DIAGNOSTIC_LOGGING = "get-diagnostic-logging"
 export const READ_YOUTUBE_LIVE_PLAYER_STATE = "read-youtube-live-player-state"
 export const REFRESH_YOUTUBE_CAPTION_RESOURCE = "refresh-youtube-caption-resource"
 export const FETCH_BILIBILI_RESOURCE = "fetch-bilibili-resource"
+export const CANCEL_BILIBILI_RESOURCE = "cancel-bilibili-resource"
 export const CONTENT_VIDEO_CONTEXT_CHANGED = "content-video-context-changed"
 export const ACTIVE_VIDEO_CONTEXT_CHANGED = "active-video-context-changed"
+export const SET_VIDEO_PAGE_ACTIVITY = "set-video-page-activity"
 
 export type ContentVideoContextChangedMessage = {
   channel: typeof RUNTIME_MESSAGE_NAMESPACE
@@ -39,18 +44,61 @@ export type ActiveVideoContextChangedMessage = {
   context: ActiveVideoContext
 }
 
+export type VideoTarget = { windowId: number; tabId: number; pageUrl: string; generation: number }
+
+export type TranscriptRequest = Partial<VideoTarget> & {
+  channel: typeof RUNTIME_MESSAGE_NAMESPACE
+  type: typeof FETCH_VIDEO_TRANSCRIPT
+  tabId: number
+  identity: VideoIdentity
+  requestId: string
+  deadlineAt: number
+  cachedTranscript?: VideoTranscript
+}
+
+export function cancelTranscriptMessage({ tabId, requestId }: Pick<TranscriptRequest, "tabId" | "requestId">) {
+  return { channel: RUNTIME_MESSAGE_NAMESPACE, type: CANCEL_VIDEO_TRANSCRIPT, tabId, requestId } as const
+}
+
+type TranscriptCancellation = ReturnType<typeof cancelTranscriptMessage>
+
+export type BilibiliTranscriptErrorCode =
+  | "bilibili_login_required"
+  | "bilibili_access_denied"
+  | "bilibili_rate_limited"
+  | "bilibili_retry_cooldown_active"
+  | "subtitle_login_required"
+  | "subtitle_access_denied"
+
+export type RuntimeTranscriptErrorCode = YouTubeTerminalReason | BilibiliTranscriptErrorCode
+
+export function cancelBilibiliResourceMessage(resourceId: string) {
+  return {
+    channel: RUNTIME_MESSAGE_NAMESPACE,
+    type: CANCEL_BILIBILI_RESOURCE,
+    resourceId,
+  } as const
+}
+
 export type RuntimeRequestMessage =
-  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof GET_ACTIVE_VIDEO_CONTEXT }
-  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof OPEN_SIDEPANEL; tabId?: number }
-  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof ANALYZE_VIDEO; tabId?: number }
+  | TranscriptCancellation
+  | {
+      channel: typeof RUNTIME_MESSAGE_NAMESPACE
+      type: typeof CANCEL_BILIBILI_RESOURCE
+      resourceId: string
+    }
+  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof GET_ACTIVE_VIDEO_CONTEXT } & Partial<VideoTarget>
+  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof GET_DIAGNOSTIC_LOGGING }
+  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof OPEN_SIDEPANEL } & Partial<VideoTarget>
+  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof ANALYZE_VIDEO } & Partial<VideoTarget>
   | {
       channel: typeof RUNTIME_MESSAGE_NAMESPACE
       type: typeof JUMP_TO_TIMESTAMP
-      tabId?: number
+      openVideo?: boolean
       identity: VideoIdentity
       timestampSeconds: number
-    }
-  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof FETCH_VIDEO_TRANSCRIPT; tabId?: number }
+    } & Partial<VideoTarget>
+  | TranscriptRequest
   | {
       channel: typeof RUNTIME_MESSAGE_NAMESPACE
       type: typeof READ_YOUTUBE_LIVE_PLAYER_STATE
@@ -66,7 +114,15 @@ export type RuntimeRequestMessage =
       channel: typeof RUNTIME_MESSAGE_NAMESPACE
       type: typeof FETCH_BILIBILI_RESOURCE
       url: string
+      pageUrl: string
+      requestId?: string
+      resourceId?: string
+      deadlineAt?: number
     }
+
+export type DiagnosticLoggingResponseMessage =
+  | { ok: true; type: typeof GET_DIAGNOSTIC_LOGGING; tabId: number | null; enabled: boolean }
+  | { ok: false; type: typeof GET_DIAGNOSTIC_LOGGING; tabId: number | null; enabled: false }
 
 export type RuntimeResponseMessage =
   | { ok: true; type: typeof GET_ACTIVE_VIDEO_CONTEXT; tabId: number | null; context: ActiveVideoContext }
@@ -112,6 +168,7 @@ export type RuntimeResponseMessage =
       status: number
       body: string
       encoding: "utf8" | "base64"
+      retryAfter?: string
     }
   | {
       ok: false
@@ -125,17 +182,22 @@ export type RuntimeResponseMessage =
         | typeof FETCH_BILIBILI_RESOURCE
         | typeof REFRESH_YOUTUBE_CAPTION_RESOURCE
       error: string
+      errorCode?: RuntimeTranscriptErrorCode
+      httpStatus?: number
       tabId: number | null
     }
 
 export type ContentScriptRequestMessage =
+  | TranscriptCancellation
+  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof SET_VIDEO_PAGE_ACTIVITY; active: boolean; revision: number }
   | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof GET_ACTIVE_VIDEO_CONTEXT }
   | {
       channel: typeof RUNTIME_MESSAGE_NAMESPACE
       type: typeof JUMP_TO_TIMESTAMP
+      identity: VideoIdentity
       timestampSeconds: number
     }
-  | { channel: typeof RUNTIME_MESSAGE_NAMESPACE; type: typeof FETCH_VIDEO_TRANSCRIPT }
+  | TranscriptRequest
 
 export type ContentScriptResponseMessage =
   | { ok: true; type: typeof GET_ACTIVE_VIDEO_CONTEXT; context: ActiveVideoContext }
@@ -150,10 +212,15 @@ export type ContentScriptResponseMessage =
       ok: false
       type: typeof GET_ACTIVE_VIDEO_CONTEXT | typeof JUMP_TO_TIMESTAMP | typeof FETCH_VIDEO_TRANSCRIPT
       error: string
+      errorCode?: RuntimeTranscriptErrorCode
+      httpStatus?: number
     }
 
 const requestTypeSchema = z.enum([
+  CANCEL_VIDEO_TRANSCRIPT,
+  CANCEL_BILIBILI_RESOURCE,
   GET_ACTIVE_VIDEO_CONTEXT,
+  GET_DIAGNOSTIC_LOGGING,
   OPEN_SIDEPANEL,
   ANALYZE_VIDEO,
   JUMP_TO_TIMESTAMP,
@@ -169,7 +236,35 @@ export function isRuntimeRequestMessage(value: unknown): value is RuntimeRequest
     && value.channel === RUNTIME_MESSAGE_NAMESPACE
     && requestTypeSchema.safeParse(value.type).success
   )) return false
-  if (value.type === FETCH_BILIBILI_RESOURCE) return isAllowedBilibiliResourceUrl(value.url)
+  if (value.type === GET_DIAGNOSTIC_LOGGING) return Object.keys(value).length === 2
+  const validId = typeof value.requestId === "string" && /^[\w-]{1,80}$/.test(value.requestId)
+  if (value.type === FETCH_VIDEO_TRANSCRIPT || value.type === CANCEL_VIDEO_TRANSCRIPT) {
+    if (typeof value.tabId !== "number" || !Number.isSafeInteger(value.tabId) || value.tabId < 0 || !validId) return false
+    return value.type === CANCEL_VIDEO_TRANSCRIPT
+      || (
+        Number.isSafeInteger(value.deadlineAt)
+        && videoIdentitySchema.safeParse(value.identity).success
+        && (value.cachedTranscript === undefined || isValidCachedBilibiliTranscript(value.identity, value.cachedTranscript))
+      )
+  }
+  const validResourceId = typeof value.resourceId === "string" && /^[\w-]{16,80}$/.test(value.resourceId)
+  const validResourceDeadline = typeof value.deadlineAt === "number"
+    && Number.isSafeInteger(value.deadlineAt)
+    && value.deadlineAt > Date.now()
+    && value.deadlineAt <= Date.now() + 45_000
+  if (value.type === CANCEL_BILIBILI_RESOURCE) return validResourceId
+    && Object.keys(value).every(key => ["channel", "type", "resourceId"].includes(key))
+  if (value.type === FETCH_BILIBILI_RESOURCE) {
+    const hasResourceId = value.resourceId !== undefined
+    const hasDeadline = value.deadlineAt !== undefined
+    const independent = hasResourceId || hasDeadline
+    return isAllowedBilibiliTransport(value.url, value.pageUrl)
+      && typeof value.pageUrl === "string"
+      && (value.requestId === undefined || validId)
+      && (independent || validId)
+      && (!independent || (hasResourceId && hasDeadline && validResourceId && validResourceDeadline))
+      && !(value.requestId !== undefined && independent)
+  }
   if (value.type === READ_YOUTUBE_LIVE_PLAYER_STATE) {
     return typeof value.videoId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value.videoId)
   }
@@ -226,6 +321,16 @@ const activeVideoContextSchema = z.object({
   author: boundedString(MAX_ACTIVE_CONTEXT_TEXT_LENGTH).nullable(),
   timestampSeconds: z.number().finite().nonnegative(),
   isReady: z.boolean(),
+  metadataErrorCode: z.enum([
+    "metadata_fetch_failed",
+    "metadata_api_rejected",
+    "bilibili_session_restricted",
+    "bilibili_login_required",
+    "bilibili_access_denied",
+    "bilibili_rate_limited",
+    "bilibili_retry_cooldown_active",
+    "current_part_cid_missing",
+  ]).nullable().optional(),
 }).superRefine((context, issueContext) => {
   if (context.platform === "bilibili") {
     const expected = context.videoId && context.partId
@@ -264,13 +369,24 @@ export function isActiveVideoContextChangedMessage(
 }
 
 export function isContentScriptRequestMessage(value: unknown): value is ContentScriptRequestMessage {
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>
+    if (record.channel === RUNTIME_MESSAGE_NAMESPACE && record.type === SET_VIDEO_PAGE_ACTIVITY) {
+      return typeof record.active === "boolean"
+        && typeof record.revision === "number" && Number.isSafeInteger(record.revision) && record.revision > 0
+    }
+  }
   if (!isRuntimeRequestMessage(value)) {
     return false
   }
 
-  return value.type === GET_ACTIVE_VIDEO_CONTEXT
-    || value.type === JUMP_TO_TIMESTAMP
-    || value.type === FETCH_VIDEO_TRANSCRIPT
+  if (value.type === JUMP_TO_TIMESTAMP) {
+    return videoIdentitySchema.safeParse(value.identity).success
+      && typeof value.timestampSeconds === "number"
+      && Number.isFinite(value.timestampSeconds)
+  }
+
+  return value.type === GET_ACTIVE_VIDEO_CONTEXT || value.type === FETCH_VIDEO_TRANSCRIPT || value.type === CANCEL_VIDEO_TRANSCRIPT
 }
 
 const tabIdSchema = z.number().int().nonnegative().nullable()
@@ -322,6 +438,7 @@ const youtubeLivePlayerStateSchema = z.object({
   })).max(100),
 })
 const youtubeTimedtextCandidateSchema = z.object({
+  responseStatus: z.literal([401, 403, 429]).optional(),
   url: z.string().min(1).max(16_384),
   videoId: z.string().min(1).max(128),
   languageCode: z.string().min(1).max(64),
@@ -332,17 +449,30 @@ const videoTranscriptSchema = z.object({
   segments: z.array(transcriptSegmentSchema).max(MAX_TRANSCRIPT_CUES),
   language: z.string().nullable().optional(),
   source: z.enum(["manual", "auto", "unknown"]),
+  bilibiliResourceKey: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   raw: z.object({
     format: z.literal("vtt"),
     text: z.string(),
     sourceUrl: z.string().url().nullable().optional(),
   }).optional(),
 })
+const cachedTranscriptSchema = videoTranscriptSchema.omit({ raw: true }).strict()
+
+function isValidCachedBilibiliTranscript(identity: unknown, transcript: unknown): boolean {
+  if (!isRecord(identity) || identity.platform !== "bilibili") return false
+  const parsed = cachedTranscriptSchema.safeParse(transcript)
+  if (!parsed.success) return false
+  return Boolean(parsed.data.bilibiliResourceKey)
+}
 const runtimeResponseSuccessSchema = z.discriminatedUnion("type", [
   z.object({
     ok: z.literal(true), type: z.literal(GET_ACTIVE_VIDEO_CONTEXT), tabId: tabIdSchema,
     context: activeVideoContextSchema,
   }),
+  z.object({
+    ok: z.literal(true), type: z.literal(GET_DIAGNOSTIC_LOGGING), tabId: tabIdSchema,
+    enabled: z.boolean(),
+  }).strict(),
   z.object({
     ok: z.literal(true), type: z.literal(OPEN_SIDEPANEL), tabId: tabIdSchema,
     opened: z.boolean(),
@@ -358,6 +488,14 @@ const runtimeResponseSuccessSchema = z.discriminatedUnion("type", [
   z.object({
     ok: z.literal(true), type: z.literal(FETCH_VIDEO_TRANSCRIPT), tabId: tabIdSchema,
     video: videoInfoSchema, transcript: videoTranscriptSchema,
+  }).superRefine((row, issueContext) => {
+    if (row.transcript.bilibiliResourceKey && row.video.platform !== "bilibili") {
+      issueContext.addIssue({
+        code: "custom",
+        path: ["transcript", "bilibiliResourceKey"],
+        message: "A Bilibili resource key requires a Bilibili video.",
+      })
+    }
   }),
   z.object({
     ok: z.literal(true), type: z.literal(READ_YOUTUBE_LIVE_PLAYER_STATE), tabId: tabIdSchema,
@@ -371,11 +509,52 @@ const runtimeResponseSuccessSchema = z.discriminatedUnion("type", [
     ok: z.literal(true), type: z.literal(FETCH_BILIBILI_RESOURCE), tabId: tabIdSchema,
     status: z.number().int().min(100).max(599), body: z.string().max(12 * 1024 * 1024),
     encoding: z.enum(["utf8", "base64"]).default("utf8"),
+    retryAfter: z.string().max(256).regex(/^[\x20-\x7e]*$/).optional(),
   }),
 ])
-const runtimeResponseFailureSchema = z.object({
-  ok: z.literal(false), type: requestTypeSchema, error: z.string(), tabId: tabIdSchema.nullish(),
-})
+const runtimeResponseFailureSchema = z.union([
+  z.object({
+    ok: z.literal(false),
+    type: z.enum([
+      GET_ACTIVE_VIDEO_CONTEXT,
+      OPEN_SIDEPANEL,
+      ANALYZE_VIDEO,
+      JUMP_TO_TIMESTAMP,
+      FETCH_VIDEO_TRANSCRIPT,
+      READ_YOUTUBE_LIVE_PLAYER_STATE,
+      REFRESH_YOUTUBE_CAPTION_RESOURCE,
+      FETCH_BILIBILI_RESOURCE,
+    ]),
+    error: z.string(),
+    errorCode: z.enum([
+      "youtube_access_denied",
+      "youtube_rate_limited",
+      "bilibili_login_required",
+      "bilibili_access_denied",
+      "bilibili_rate_limited",
+      "bilibili_retry_cooldown_active",
+      "subtitle_login_required",
+      "subtitle_access_denied",
+    ]).optional(),
+    httpStatus: z.literal([401, 403, 429]).optional(),
+    tabId: tabIdSchema.nullish(),
+  }).refine(row => {
+    if (row.errorCode === undefined) return row.httpStatus === undefined
+    if (row.type !== FETCH_VIDEO_TRANSCRIPT) return false
+    if (row.httpStatus === undefined) return row.errorCode !== "youtube_access_denied"
+      && row.errorCode !== "youtube_rate_limited"
+    if (row.errorCode === "youtube_access_denied" || row.errorCode === "youtube_rate_limited") {
+      return row.errorCode === youtubeTerminalReason(row.httpStatus)
+    }
+    return true
+  }),
+  z.object({
+    ok: z.literal(false),
+    type: z.literal(GET_DIAGNOSTIC_LOGGING),
+    tabId: tabIdSchema,
+    enabled: z.literal(false),
+  }).strict(),
+])
 const runtimeResponseMessageSchema = z.union([
   runtimeResponseSuccessSchema,
   runtimeResponseFailureSchema,
@@ -388,9 +567,17 @@ export type RuntimeMessageParseError = {
   tabId: null
 }
 
-export async function sendRuntimeMessage<TResponse extends RuntimeResponseMessage>(
+type RuntimeMessageResponse = RuntimeResponseMessage | DiagnosticLoggingResponseMessage
+
+export function sendRuntimeMessage(
+  message: Extract<RuntimeRequestMessage, { type: typeof GET_DIAGNOSTIC_LOGGING }>,
+): Promise<DiagnosticLoggingResponseMessage | RuntimeMessageParseError>
+export function sendRuntimeMessage(
+  message: Exclude<RuntimeRequestMessage, { type: typeof GET_DIAGNOSTIC_LOGGING }>,
+): Promise<RuntimeResponseMessage | RuntimeMessageParseError>
+export async function sendRuntimeMessage(
   message: RuntimeRequestMessage,
-): Promise<TResponse | RuntimeMessageParseError> {
+): Promise<RuntimeMessageResponse | RuntimeMessageParseError> {
   let raw: unknown
   try {
     raw = await chrome.runtime.sendMessage(message)
@@ -416,7 +603,7 @@ export async function sendRuntimeMessage<TResponse extends RuntimeResponseMessag
       tabId: null,
     }
   }
-  return parsed.data as TResponse
+  return parsed.data as RuntimeMessageResponse
 }
 
 export function isRuntimeMessageParseError(value: unknown): value is RuntimeMessageParseError {

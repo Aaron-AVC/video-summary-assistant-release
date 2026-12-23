@@ -1,4 +1,4 @@
-import { Loader2, PlusCircle, Save, Sparkles, Star, Trash2 } from "lucide-react"
+import { Loader2, PlusCircle, Save, Star, Trash2 } from "lucide-react"
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react"
 import * as z from "zod"
 
@@ -30,7 +30,7 @@ import {
   SelectValue
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { type ProviderConnectionStatus } from "@/features/settings/components/connection-test"
+import { currentConnectionStatus, type ProviderConnectionStatus } from "@/features/settings/components/connection-test"
 import { SettingsSection } from "@/features/common/components/settings-ui"
 import {
   DEFAULT_PROVIDER_GENERATION_TIMEOUT_SEC,
@@ -49,8 +49,10 @@ import {
   type ProviderConfigRecord
 } from "@/features/settings/lib/settings-storage"
 import { useI18n } from "@/lib/i18n/i18n-provider"
+import { useAiConsent } from "@/features/ai-consent/components/ai-consent-provider"
 
 type ProviderFormProps = {
+  active?: boolean
   connectionStatus?: ProviderConnectionStatus | null
   onSelectedProviderChange?: (provider: ProviderConfigRecord | null) => void
   onProvidersChange?: (providers: ProviderConfigRecord[]) => void
@@ -103,12 +105,14 @@ function createEmptyState(defaultSelected = false): ProviderDraft {
 }
 
 export function ProviderForm({
-  connectionStatus = null,
+  active = true,
+  connectionStatus: lastStatus = null,
   onSelectedProviderChange,
   onProvidersChange,
   refreshToken = 0
 }: ProviderFormProps) {
   const { t } = useI18n()
+  const { ensureConsent } = useAiConsent()
   const [providerConfigs, setProviderConfigs] = useState<ProviderConfigRecord[]>([])
   const [selectedProviderId, setSelectedProviderId] = useState<string>("new")
   const [draft, setDraft] = useState<ProviderDraft>(createEmptyState(true))
@@ -127,9 +131,14 @@ export function ProviderForm({
     useState<PendingProviderCredentialConsent | null>(null)
   const apiKeyInputRef = useRef<HTMLInputElement>(null)
   const [fieldErrors, setFieldErrors] = useState<ProviderFieldErrors>({})
-  const [isLoading, setIsLoading] = useState(true)
+  const [reading, setReading] = useState(true)
+  const [readFailure, setReadFailure] = useState<{
+    id?: string
+    committed?: "save" | "delete"
+  } | null>(null)
   const [isSaving, setIsSaving] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
+  const isLoading = reading || Boolean(readFailure) || isDeleting
   const [isFetchingModels, setIsFetchingModels] = useState(false)
   const [modelSearch, setModelSearch] = useState("")
   const [feedback, setFeedback] = useState<{
@@ -147,6 +156,10 @@ export function ProviderForm({
 
   useEffect(() => {
     void hydrate()
+    return () => {
+      formRevisionRef.current += 1
+      modelsRequestRevisionRef.current += 1
+    }
   }, [refreshToken])
 
   const selectedProvider = useMemo(
@@ -154,43 +167,53 @@ export function ProviderForm({
       providerConfigs.find((provider) => provider.id === selectedProviderId) ?? null,
     [providerConfigs, selectedProviderId]
   )
+  const defaultLocked = providerConfigs.length === 0 || Boolean(selectedProvider?.isDefault)
+  const connectionStatus = currentConnectionStatus(lastStatus, selectedProvider)
+  const matchesSavedDraft = selectedProvider && !draft.apiKey.trim()
+    && draft.model.trim() === selectedProvider.model
+    && providerDestinationOrNull(draft.baseUrl) === providerDestinationOrNull(selectedProvider.baseUrl)
 
   useEffect(() => {
-    onSelectedProviderChange?.(selectedProvider)
-  }, [onSelectedProviderChange, selectedProvider])
+    onSelectedProviderChange?.(!active || isLoading ? null : selectedProvider)
+  }, [active, onSelectedProviderChange, selectedProvider, isLoading])
 
-  async function hydrate(nextSelectedProviderId?: string | null) {
-    formRevisionRef.current += 1
+  async function hydrate(id?: string, committed?: "save" | "delete") {
+    const revision = ++formRevisionRef.current
     invalidateModelsRequest()
     clearCredentialConsent()
-    setIsLoading(true)
+    setReading(true)
     setPendingCredentialConsent(null)
+    setFeedback({ state: "idle", title: "", message: "" })
+    draftCredentialRef.current = null
+    setDraft((current) => ({ ...current, apiKey: "" }))
 
-    const snapshot = await settingsStorage.getSettingsSnapshot()
+    let snapshot
+    try {
+      snapshot = await settingsStorage.getSettingsSnapshot()
+    } catch {
+      if (revision !== formRevisionRef.current) return false
+      setReadFailure({ id, committed })
+      setReading(false)
+      return false
+    }
+    if (revision !== formRevisionRef.current) return false
+    setReadFailure(null)
     const nextProviders = snapshot.providerConfigs
-    const resolvedSelectedProviderId =
-      nextSelectedProviderId ??
-      snapshot.defaultProviderId ??
-      nextProviders[0]?.id ??
-      null
+    const nextProvider = nextProviders.find((entry) => entry.id === id)
+      ?? nextProviders.find((entry) => entry.id === snapshot.defaultProviderId)
+      ?? nextProviders[0]
 
     setProviderConfigs(nextProviders)
-    const selectedId = resolvedSelectedProviderId ?? "new"
+    const selectedId = nextProvider?.id ?? "new"
     selectedProviderIdRef.current = selectedId
     setSelectedProviderId(selectedId)
-    draftCredentialRef.current = null
-    const nextDraft = resolvedSelectedProviderId
-      ? mapProviderToDraft(
-          nextProviders.find((provider) => provider.id === resolvedSelectedProviderId) ??
-            nextProviders[0] ??
-            null
-        )
-      : createEmptyState(nextProviders.length === 0)
+    const nextDraft = mapProviderToDraft(nextProvider ?? null)
     draftRef.current = nextDraft
     setDraft(nextDraft)
     setFieldErrors({})
-    setIsLoading(false)
+    setReading(false)
     onProvidersChange?.(nextProviders)
+    return true
   }
 
   function handleProviderSelection(value: string) {
@@ -272,6 +295,22 @@ export function ProviderForm({
     }))
   }
 
+  function showFieldErrors(error: z.ZodError, operation: "save" | "models") {
+    const errors: ProviderFieldErrors = {}
+    for (const issue of error.issues) {
+      const field = issue.path[0]
+      if (field === "name" || field === "baseUrl" || field === "apiKey" || field === "model" || field === "generationTimeoutSec") {
+        errors[field] = t(`provider.fieldError.${field}`)
+      }
+    }
+    setFieldErrors(errors)
+    setFeedback({
+      state: "error",
+      title: t("provider.fixFields"),
+      message: t(operation === "save" ? "provider.incomplete" : "provider.modelsIncomplete")
+    })
+  }
+
   async function handleSave(consent?: ProviderCredentialDestinationConsent) {
     const operationDraft = draftRef.current
     const selectedId = selectedProviderIdRef.current
@@ -289,9 +328,11 @@ export function ProviderForm({
     try {
       const parsed = parseProviderProfileInput(operationDraft)
       const providerId = operationDraft.id ?? globalThis.crypto.randomUUID()
-      if (!operationDraft.id && !operationDraft.apiKey.trim()) {
-        setFieldErrors({ apiKey: t("provider.requiredApiKey") })
-        throw new Error(t("provider.requiredApiKey"))
+      if (!operationDraft.hasApiKey && !operationDraft.apiKey.trim()) {
+        const message = t("provider.fieldError.apiKey")
+        setFieldErrors({ apiKey: message })
+        setFeedback({ state: "error", title: t("provider.fixFields"), message })
+        return
       }
 
       let saveConsent: ProviderCredentialDestinationConsent | undefined
@@ -355,24 +396,25 @@ export function ProviderForm({
 
       if (!isCurrent()) return
       const permissionGranted = await requestProviderHostPermission(parsed.baseUrl)
-      if (!permissionGranted) throw new Error(t("provider.permissionDenied"))
       if (!isCurrent()) return
+      if (!permissionGranted) {
+        setFeedback({ state: "error", title: t("provider.saveFailed"), message: t("provider.permissionDenied") })
+        return
+      }
 
-      await settingsStorage.saveProviderProfile({
+      const saved = await settingsStorage.saveProviderProfile({
         id: providerId,
         name: parsed.name,
         baseUrl: parsed.baseUrl,
         model: parsed.model,
         generationTimeoutSec: parsed.generationTimeoutSec,
+        makeDefault: operationDraft.isDefault && !defaultLocked,
       }, operationDraft.apiKey.trim() || undefined, saveConsent)
 
-      if (operationDraft.isDefault) {
-        await settingsStorage.setDefaultProviderConfig(providerId)
-      }
-
       const title = operationDraft.id ? t("provider.updated") : t("provider.savedTitle")
-      const message = t(operationDraft.isDefault ? "provider.successDefault" : "provider.successAvailable", { name: parsed.name })
-      await hydrate(providerId)
+      const message = t(!saved.hasApiKey ? "provider.fieldError.apiKey"
+        : saved.isDefault ? "provider.successDefault" : "provider.successAvailable", { name: parsed.name })
+      if (!isCurrent() || !await hydrate(providerId, "save")) return
       setFeedback({ state: "success", title, message })
     } catch (error) {
       if (!isCurrent()) return
@@ -386,35 +428,12 @@ export function ProviderForm({
         return
       }
       if (error instanceof z.ZodError) {
-        const nextFieldErrors: ProviderFieldErrors = {}
-
-        for (const issue of error.issues) {
-          const fieldName = issue.path[0]
-
-          if (
-            (fieldName === "name" || fieldName === "baseUrl" || fieldName === "apiKey" || fieldName === "model" || fieldName === "generationTimeoutSec") &&
-            !nextFieldErrors[fieldName]
-          ) {
-            nextFieldErrors[fieldName] = t(`provider.fieldError.${fieldName}` as
-              | "provider.fieldError.name"
-              | "provider.fieldError.baseUrl"
-              | "provider.fieldError.apiKey"
-              | "provider.fieldError.model"
-              | "provider.fieldError.generationTimeoutSec")
-          }
-        }
-
-        setFieldErrors(nextFieldErrors)
-        setFeedback({
-          state: "error",
-          title: t("provider.fixFields"),
-          message: t("provider.incomplete")
-        })
+        showFieldErrors(error, "save")
       } else {
         setFeedback({
           state: "error",
           title: t("provider.saveFailed"),
-          message: error instanceof Error ? error.message : t("provider.unknownStorageError")
+          message: t("provider.unknownStorageError")
         })
       }
     } finally {
@@ -440,17 +459,17 @@ export function ProviderForm({
 
     try {
       await settingsStorage.removeProviderConfig(draft.id)
-      await hydrate(null)
+      if (!await hydrate(undefined, "delete")) return
       setFeedback({
         state: "success",
         title: t("provider.removed"),
         message: t("provider.deleteSuccess")
       })
-    } catch (error) {
+    } catch {
       setFeedback({
         state: "error",
         title: t("provider.removeFailed"),
-        message: error instanceof Error ? error.message : t("provider.unknownStorageError")
+        message: t("provider.unknownStorageError")
       })
     } finally {
       setIsDeleting(false)
@@ -458,6 +477,8 @@ export function ProviderForm({
   }
 
   async function handleFetchModels(consent?: ProviderCredentialDestinationConsent) {
+    const aiConsent = await ensureConsent()
+    if (!aiConsent) return
     const requestRevision = ++modelsRequestRevisionRef.current
     const requestDraft = draftRef.current
     const selectedId = selectedProviderIdRef.current
@@ -472,7 +493,7 @@ export function ProviderForm({
     setFeedback({ state: "idle", title: "", message: "" })
     try {
       const providerId = requestDraft.id
-      const savedProvider = !requestDraft.apiKey.trim() && providerId
+      const savedProvider = !requestDraft.apiKey.trim() && providerId && requestDraft.hasApiKey
         ? await settingsStorage.resolveProvider(providerId)
         : null
       if (!isCurrent()) return
@@ -553,12 +574,18 @@ export function ProviderForm({
 
       if (!isCurrent()) return
       const permissionGranted = await requestProviderHostPermission(parsed.baseUrl)
-      if (!permissionGranted) throw new Error(t("provider.permissionDenied"))
       if (!isCurrent()) return
+      if (!permissionGranted) {
+        setFeedback({ state: "error", title: t("provider.fetchModelsFailed"), message: t("provider.permissionDenied") })
+        return
+      }
       const result = await fetchProviderModels({
         baseUrl: parsed.baseUrl,
         apiKey,
-      }, credentialRequestGuard ? { credentialRequestGuard } : {})
+      }, {
+        ...(credentialRequestGuard ? { credentialRequestGuard } : {}),
+        consentRevision: aiConsent.revision,
+      })
       if (!isCurrent()) return
       const nextDraft = { ...draftRef.current, modelOptions: result.models }
       draftRef.current = nextDraft
@@ -570,7 +597,9 @@ export function ProviderForm({
       }
     } catch (error) {
       if (!isCurrent()) return
-      if (error instanceof ProviderCredentialDestinationConfirmationRequired) {
+      if (error instanceof z.ZodError) {
+        showFieldErrors(error, "models")
+      } else if (error instanceof ProviderCredentialDestinationConfirmationRequired) {
         setPendingCredentialConsent({
           operation: "models",
           sourceBaseUrl: error.request.sourceBaseUrl,
@@ -578,7 +607,7 @@ export function ProviderForm({
           consent: error.request,
         })
       } else {
-        setFeedback({ state: "error", title: t("provider.fetchModelsFailed"), message: error instanceof Error ? error.message : t("provider.unknownModelsError") })
+        setFeedback({ state: "error", title: t("provider.fetchModelsFailed"), message: t("provider.unknownModelsError") })
       }
     } finally {
       if (requestRevision === modelsRequestRevisionRef.current) setIsFetchingModels(false)
@@ -600,33 +629,29 @@ export function ProviderForm({
   }
 
   return (
-    <Card className="min-w-0 overflow-hidden border-primary/10 bg-card/95 shadow-xl shadow-primary/5">
-      <CardHeader className="min-w-0 gap-4 p-4">
+    <Card className="min-w-0 overflow-hidden border-border bg-card shadow-none">
+      <CardHeader className="min-w-0 gap-3 p-4">
         <div className="flex min-w-0 flex-col gap-3 min-[720px]:flex-row min-[720px]:items-start min-[720px]:justify-between">
-          <div className="min-w-0 space-y-1.5">
+          <div className="min-w-0 space-y-1">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Badge variant="secondary" className="gap-1 rounded-full px-3 py-1">
-                <Sparkles className="h-3.5 w-3.5" />
-                {t("provider.routing")}
-              </Badge>
+              <CardTitle className="text-base [overflow-wrap:anywhere]">{t("provider.configuration")}</CardTitle>
               {selectedProvider?.isDefault ? (
-                <Badge className="gap-1 rounded-full px-3 py-1">
-                  <Star className="h-3.5 w-3.5" />
+                <Badge variant="secondary" className="gap-1">
+                  <Star className="h-3 w-3" aria-hidden />
                   {t("provider.default")}
                 </Badge>
               ) : null}
             </div>
-            <CardTitle className="[overflow-wrap:anywhere]">{t("provider.configuration")}</CardTitle>
-            <CardDescription className="[overflow-wrap:anywhere]">
+            <CardDescription className="text-xs leading-relaxed [overflow-wrap:anywhere]">
               {t("provider.description")}
             </CardDescription>
           </div>
-          <div className="w-full min-w-0 max-w-xs space-y-2">
-            <span className="text-xs font-medium uppercase tracking-[0.24em] text-muted-foreground">
+          <div className="w-full min-w-0 max-w-xs space-y-1.5">
+            <span className="text-[11px] font-medium text-muted-foreground">
               {t("provider.saved")}
             </span>
             <Select disabled={isLoading || isSaving || isFetchingModels} onValueChange={handleProviderSelection} value={selectedProviderId}>
-              <SelectTrigger className="h-11 min-w-0 rounded-xl">
+              <SelectTrigger className="h-9 min-w-0 rounded-md">
                 <SelectValue placeholder={t("provider.select")} />
               </SelectTrigger>
               <SelectContent>
@@ -650,6 +675,18 @@ export function ProviderForm({
         </div>
       </CardHeader>
       <CardContent className="min-w-0 space-y-6 p-4 pt-0">
+        {readFailure ? (
+          <Alert variant="destructive">
+            <AlertTitle>{t(readFailure.committed === "save" ? "provider.savedRefreshFailed"
+              : readFailure.committed === "delete" ? "provider.deletedRefreshFailed" : "provider.readFailed")}</AlertTitle>
+            <AlertDescription>
+              <Button type="button" variant="outline" disabled={reading}
+                onClick={() => void hydrate(readFailure.id, readFailure.committed)}>
+                {t("provider.retryRead")}
+              </Button>
+            </AlertDescription>
+          </Alert>
+        ) : null}
         {pendingCredentialConsent ? (
           <Alert className="border-destructive/30 bg-destructive/5" role="alertdialog">
             <AlertTitle>{t("provider.destinationConsentTitle")}</AlertTitle>
@@ -693,16 +730,24 @@ export function ProviderForm({
           </Alert>
         ) : null}
 
-        {connectionStatus && connectionStatus.providerId === selectedProvider?.id ? (
+        {!isLoading && connectionStatus && selectedProvider && (connectionStatus.needsRefresh || matchesSavedDraft) ? (
           <Alert
             variant={connectionStatus.state === "error" ? "destructive" : "default"}>
             <AlertTitle>{connectionStatus.title}</AlertTitle>
-            <AlertDescription>{connectionStatus.message}</AlertDescription>
+            <AlertDescription>
+              {connectionStatus.message}
+              {connectionStatus.needsRefresh ? (
+                <Button type="button" variant="outline" disabled={isSaving || isFetchingModels}
+                  onClick={() => void hydrate(selectedProvider.id)}>
+                  {t("provider.reloadDiscardDraft")}
+                </Button>
+              ) : null}
+            </AlertDescription>
           </Alert>
         ) : null}
 
         <div className="grid min-w-0 gap-4 min-[760px]:grid-cols-[1.35fr_0.65fr]">
-          <SettingsSection className="min-w-0 bg-background/70 p-4">
+          <SettingsSection className="min-w-0 bg-background/70 p-3.5">
             <FieldGroup>
               <ProviderField
                 description={t("provider.nameDescription")}
@@ -713,7 +758,7 @@ export function ProviderForm({
                 <Input
                   aria-invalid={Boolean(fieldErrors.name)}
                   autoComplete="off"
-                  className="h-11 rounded-xl"
+                  className="h-9 rounded-md"
                   disabled={isLoading || isSaving}
                   id="provider-name"
                   onChange={(event) => updateDraft("name", event.target.value)}
@@ -722,7 +767,7 @@ export function ProviderForm({
                 />
               </ProviderField>
 
-              <div className="grid min-w-0 gap-5 min-[620px]:grid-cols-2">
+              <div className="grid min-w-0 gap-4 min-[620px]:grid-cols-2">
                 <ProviderField
                   description={t("provider.baseUrlDescription")}
                   error={fieldErrors.baseUrl}
@@ -732,7 +777,7 @@ export function ProviderForm({
                   <Input
                     aria-invalid={Boolean(fieldErrors.baseUrl)}
                     autoComplete="url"
-                    className="h-11 min-w-0 rounded-xl"
+                    className="h-9 min-w-0 rounded-md"
                     disabled={isLoading || isSaving}
                     id="provider-base-url"
                     onChange={(event) => updateDraft("baseUrl", event.target.value)}
@@ -749,7 +794,7 @@ export function ProviderForm({
                   <Input
                     aria-invalid={Boolean(fieldErrors.model)}
                     autoComplete="off"
-                    className="h-11 min-w-0 rounded-xl"
+                    className="h-9 min-w-0 rounded-md"
                     disabled={isLoading || isSaving}
                     id="provider-model"
                     onChange={(event) => updateDraft("model", event.target.value)}
@@ -760,7 +805,7 @@ export function ProviderForm({
               </div>
 
               <ProviderField
-                description={draft.hasApiKey ? t("provider.keepKey") : t("provider.newKey")}
+                description={draft.hasApiKey ? t("provider.keepKey") : draft.id ? t("provider.fieldError.apiKey") : t("provider.newKey")}
                 error={fieldErrors.apiKey}
                 id="provider-api-key"
                 label={t("provider.apiKey")}
@@ -768,7 +813,7 @@ export function ProviderForm({
                 <Input
                   aria-invalid={Boolean(fieldErrors.apiKey)}
                   autoComplete="off"
-                  className="h-11 min-w-0 rounded-xl"
+                  className="h-9 min-w-0 rounded-md"
                   disabled={isLoading || isSaving}
                   id="provider-api-key"
                   onChange={(event) => updateDraft("apiKey", event.target.value)}
@@ -788,7 +833,7 @@ export function ProviderForm({
                   disabled={isLoading || isSaving}
                   onValueChange={(value) => updateDraft("generationTimeoutSec", Number(value))}
                   value={String(draft.generationTimeoutSec ?? DEFAULT_PROVIDER_GENERATION_TIMEOUT_SEC)}>
-                  <SelectTrigger className="h-11 min-w-0 rounded-xl" id="provider-generation-timeout">
+                  <SelectTrigger className="h-9 min-w-0 rounded-md" id="provider-generation-timeout">
                     <SelectValue placeholder={t("provider.selectTimeout")} />
                   </SelectTrigger>
                   <SelectContent>
@@ -802,7 +847,7 @@ export function ProviderForm({
               </ProviderField>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
-                  className="rounded-xl"
+                  size="sm"
                   disabled={isLoading || isSaving || isFetchingModels}
                   onClick={() => void handleFetchModels()}
                   type="button"
@@ -813,7 +858,7 @@ export function ProviderForm({
                 {draft.modelOptions.length > 0 ? (
                   <Input
                     aria-label={t("provider.searchModels")}
-                    className="h-10 min-w-0 max-w-xs rounded-xl"
+                    className="h-8 min-w-0 max-w-xs rounded-md"
                     onChange={(event) => setModelSearch(event.target.value)}
                     placeholder={t("provider.searchModels")}
                     value={modelSearch}
@@ -821,13 +866,14 @@ export function ProviderForm({
                 ) : null}
               </div>
               {draft.modelOptions.length > 0 ? (
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-1.5">
                   {draft.modelOptions
                     .filter((model) => model.toLowerCase().includes(modelSearch.trim().toLowerCase()))
                     .map((model) => (
                       <Button
                         key={model}
-                        className="h-auto max-w-full min-w-0 whitespace-normal text-left [overflow-wrap:anywhere]"
+                        size="xs"
+                        className="h-auto max-w-full min-w-0 whitespace-normal py-1 text-left font-mono [overflow-wrap:anywhere]"
                         onClick={() => updateDraft("model", model)}
                         type="button"
                         variant="secondary">
@@ -839,17 +885,17 @@ export function ProviderForm({
             </FieldGroup>
           </SettingsSection>
 
-          <SettingsSection className="min-w-0 space-y-4 bg-muted/40 p-4">
-            <div className="space-y-2">
+          <SettingsSection className="min-w-0 space-y-3 bg-muted/40 p-3.5">
+            <div className="space-y-1">
               <p className="text-sm font-medium text-foreground">{t("provider.defaultProvider")}</p>
-              <p className="text-sm leading-6 text-muted-foreground">
+              <p className="text-xs leading-5 text-muted-foreground">
                 {t("provider.defaultProviderDescription")}
               </p>
             </div>
             <Field
-              data-disabled={isLoading || isSaving}
+              data-disabled={isLoading || isSaving || defaultLocked}
               orientation="horizontal"
-              className="rounded-lg border bg-background/80 px-4 py-3">
+              className="rounded-md border bg-background px-3 py-2.5">
               <FieldContent>
                 <FieldLabel htmlFor="provider-default">
                   {t("provider.useAsDefault")}
@@ -860,20 +906,20 @@ export function ProviderForm({
               </FieldContent>
               <Switch
                 checked={draft.isDefault}
-                disabled={isLoading || isSaving}
+                disabled={isLoading || isSaving || defaultLocked}
                 id="provider-default"
                 onCheckedChange={(checked) => updateDraft("isDefault", checked)}
               />
             </Field>
 
-            <div className="rounded-2xl border border-dashed border-primary/20 bg-primary/5 p-4">
-              <p className="text-xs font-medium uppercase tracking-[0.2em] text-primary">
+            <div className="rounded-md border border-border bg-background/70 p-3">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                 {t("provider.selectionStatus")}
               </p>
-              <div className="mt-3 space-y-2 text-sm text-muted-foreground">
+              <div className="mt-2 space-y-1 text-xs text-muted-foreground">
                 <p>
                   {selectedProvider
-                    ? t("provider.editingStatus", { name: selectedProvider.name })
+                    ? selectedProvider.hasApiKey ? t("provider.editingStatus", { name: selectedProvider.name }) : t("provider.fieldError.apiKey")
                     : t("provider.createToUnlock")}
                 </p>
                 <p>
@@ -884,9 +930,10 @@ export function ProviderForm({
               </div>
             </div>
 
-            <div className="flex min-w-0 flex-wrap gap-3">
+            <div className="flex min-w-0 flex-wrap gap-2">
               <Button
-                className="flex-1 rounded-xl"
+                size="sm"
+                className="flex-1"
                 disabled={isLoading || isSaving}
                 onClick={() => void handleSave()}>
                 {isSaving ? (
@@ -897,7 +944,7 @@ export function ProviderForm({
                 {draft.id ? t("provider.update") : t("provider.save")}
               </Button>
               <Button
-                className="rounded-xl"
+                size="sm"
                 disabled={isLoading || isSaving}
                 onClick={() => handleProviderSelection("new")}
                 type="button"
@@ -906,7 +953,7 @@ export function ProviderForm({
                 {t("provider.new")}
               </Button>
               <Button
-                className="rounded-xl"
+                size="sm"
                 disabled={isLoading || isSaving || isDeleting || !draft.id}
                 onClick={handleDelete}
                 type="button"

@@ -1,6 +1,9 @@
 import type { TranscriptSegment, VideoIdentity } from "@/features/platform/types"
+import type { DocumentInfo } from "@/features/transcript/lib/document"
 import type { TranscriptCacheEntity } from "@/lib/schemas/persistence"
+import { TranscriptOperation } from "@/lib/runtime/transcript-operation"
 import {
+  StaleTranscriptError,
   type CurrentTranscriptResult,
 } from "@/sidepanel/lib/load-current-transcript"
 import {
@@ -19,8 +22,9 @@ import {
 } from "@/sidepanel/transcript/transcript-finalization"
 
 export type TranscriptSnapshot = {
+  localSourceId?: string
   cues: TranscriptSegment[]
-  identity: VideoIdentity | null
+  identity: VideoIdentity | DocumentInfo | null
   title: string | null
   fingerprint: string | null
   rawVtt: string | null
@@ -29,8 +33,9 @@ export type TranscriptSnapshot = {
 }
 
 export type TranscriptPublication = {
+  localSourceId?: string
   cues: TranscriptSegment[]
-  identity: VideoIdentity | null
+  identity: TranscriptSnapshot["identity"]
   title: string | null
   fingerprint: string | null
   rawVtt: string | null
@@ -41,10 +46,12 @@ type TranscriptListener = () => void
 export type TranscriptControllerDependencies = {
   readCached: (contentKey: string) => Promise<CachedTranscriptCandidate | null>
   loadRemote: (input: {
+    operation: TranscriptOperation
     request: TranscriptAcquisitionRequest
     isCurrent: () => boolean
+    cachedTranscript?: import("@/features/platform/types").VideoTranscript
   }) => Promise<CurrentTranscriptResult>
-  saveCache: (input: TranscriptCacheEntity) => Promise<unknown>
+  saveCache: (input: TranscriptCacheEntity, canWrite?: () => boolean) => Promise<unknown>
   now?: () => string
 }
 
@@ -60,6 +67,7 @@ export type LoadCurrentTranscriptInput = {
 }
 
 export type AcquireTranscriptForTaskInput = {
+  signal?: AbortSignal
   request: TranscriptAcquisitionRequest
   session: TranscriptSessionSnapshot
   forceReload: boolean
@@ -93,7 +101,7 @@ function cloneSnapshot(snapshot: TranscriptSnapshot): TranscriptSnapshot {
   }
 }
 
-function sameIdentity(left: VideoIdentity | null, right: VideoIdentity | null): boolean {
+function sameIdentity(left: TranscriptSnapshot["identity"], right: TranscriptSnapshot["identity"]): boolean {
   if (left === right) return true
   if (!left || !right) return false
   return left.platform === right.platform
@@ -113,9 +121,14 @@ function sameCues(left: TranscriptSegment[], right: TranscriptSegment[]): boolea
   })
 }
 
+function checkTranscriptIdentity(request: TranscriptAcquisitionRequest, result: CurrentTranscriptResult) {
+  if (!sameIdentity(request.video, result.video)) throw new StaleTranscriptError()
+}
+
 function sameSnapshot(left: TranscriptSnapshot, right: TranscriptSnapshot): boolean {
   return sameCues(left.cues, right.cues)
     && sameIdentity(left.identity, right.identity)
+    && left.localSourceId === right.localSourceId
     && left.title === right.title
     && left.fingerprint === right.fingerprint
     && left.rawVtt === right.rawVtt
@@ -126,6 +139,7 @@ function sameSnapshot(left: TranscriptSnapshot, right: TranscriptSnapshot): bool
 export class TranscriptController {
   private snapshot = createInitialSnapshot()
   private loadEpoch = 0
+  private manual?: TranscriptOperation
   private readonly listeners = new Set<TranscriptListener>()
 
   constructor(private readonly dependencies: TranscriptControllerDependencies) {}
@@ -140,13 +154,19 @@ export class TranscriptController {
   }
 
   beginLoadEpoch(): number {
+    this.manual?.abort(new StaleTranscriptError())
     this.loadEpoch += 1
     return this.loadEpoch
   }
 
   invalidateLoadEpoch(): number {
-    this.loadEpoch += 1
-    return this.loadEpoch
+    const epoch = this.beginLoadEpoch()
+    if (this.manual) this.setLoading(false)
+    return epoch
+  }
+
+  cancelLoad(): void {
+    this.manual?.cancel()
   }
 
   captureLoadEpoch(): number {
@@ -165,7 +185,14 @@ export class TranscriptController {
     onPublished,
   }: LoadCurrentTranscriptInput): Promise<CurrentTranscriptResult> {
     const epoch = this.beginLoadEpoch()
-    const isCurrent = () => this.isLoadEpochCurrent(epoch) && isTargetCurrent()
+    const operation = new TranscriptOperation()
+    this.manual = operation
+    const ownsTarget = () => this.isLoadEpochCurrent(epoch) && isTargetCurrent()
+    const isCurrent = () => !operation.signal.aborted && ownsTarget()
+    const check = () => {
+      operation.check()
+      if (!ownsTarget()) throw new StaleTranscriptError()
+    }
 
     this.setLoading(true)
     this.setError(null)
@@ -173,24 +200,27 @@ export class TranscriptController {
     try {
       const currentSnapshot = this.getSnapshot()
       const session: TranscriptSessionSnapshot = {
-        identity: currentSnapshot.identity,
+        identity: currentSnapshot.identity?.platform ? currentSnapshot.identity : null,
         segments: currentSnapshot.cues,
         rawVtt: currentSnapshot.rawVtt,
       }
-      const result = await acquireTranscript({
+      const result = await operation.wait(() => acquireTranscript({
         request,
         session,
         forceReload,
         isCurrent,
         readCached: this.dependencies.readCached,
-        loadRemote: this.dependencies.loadRemote,
-      })
+        loadRemote: input => this.dependencies.loadRemote({ ...input, operation }),
+      }))
+      check()
+      checkTranscriptIdentity(request, result)
       const previousFingerprint = this.snapshot.fingerprint
-      const finalization = await prepareCurrentTranscriptFinalization({
+      const finalization = await operation.wait(() => prepareCurrentTranscriptFinalization({
         result,
         previousFingerprint,
         isCurrent,
-      })
+      }))
+      check()
 
       if (finalization.shouldInvalidateAsk && previousFingerprint) {
         onFingerprintChanged?.({
@@ -199,6 +229,7 @@ export class TranscriptController {
         })
       }
 
+      check()
       this.publish({
         ...finalization.publication,
         fingerprint: finalization.fingerprint,
@@ -206,36 +237,48 @@ export class TranscriptController {
       onPublished?.(this.getSnapshot())
 
       const now = this.dependencies.now?.() ?? new Date().toISOString()
-      await this.dependencies.saveCache(buildTranscriptCacheWrite({
+      check()
+      await operation.wait(() => this.dependencies.saveCache(buildTranscriptCacheWrite({
         result,
         fingerprint: finalization.fingerprint,
         now,
-      }))
+      }), () => isCurrent() && Date.now() < operation.deadlineAt))
+      check()
       return result
     } catch (error) {
-      if (isCurrent()) {
+      if (ownsTarget() && !(error instanceof DOMException && error.name === "AbortError")) {
         this.setError(error instanceof Error ? error.message : "Unknown transcript error.")
       }
       throw error
     } finally {
-      if (isCurrent()) this.setLoading(false)
+      operation.dispose()
+      if (this.manual === operation) this.manual = undefined
+      if (this.isLoadEpochCurrent(epoch)) this.setLoading(false)
     }
   }
 
   async acquireForTask({
+    signal,
     request,
     session,
     forceReload,
     isTaskCurrent,
   }: AcquireTranscriptForTaskInput): Promise<CurrentTranscriptResult> {
-    return acquireTranscript({
-      request,
-      session,
-      forceReload,
-      isCurrent: isTaskCurrent,
-      readCached: this.dependencies.readCached,
-      loadRemote: this.dependencies.loadRemote,
-    })
+    const operation = new TranscriptOperation(undefined, signal)
+    try {
+      const result = await operation.wait(() => acquireTranscript({
+        request,
+        session,
+        forceReload,
+        isCurrent: () => !operation.signal.aborted && isTaskCurrent(),
+        readCached: this.dependencies.readCached,
+        loadRemote: input => this.dependencies.loadRemote({ ...input, operation }),
+      }))
+      checkTranscriptIdentity(request, result)
+      return result
+    } finally {
+      operation.dispose()
+    }
   }
 
   async prepareTaskFinalization({
@@ -245,8 +288,8 @@ export class TranscriptController {
     return prepareAnalysisTaskTranscriptFinalization({ result, taskSource })
   }
 
-  async saveTaskCache(input: SaveTaskCacheInput): Promise<void> {
-    await this.dependencies.saveCache(buildAnalysisTaskTranscriptCacheWrite(input))
+  async saveTaskCache(input: SaveTaskCacheInput, canWrite?: () => boolean): Promise<void> {
+    await this.dependencies.saveCache(buildAnalysisTaskTranscriptCacheWrite(input), canWrite)
   }
 
   publish(publication: TranscriptPublication): TranscriptSnapshot {
@@ -254,6 +297,7 @@ export class TranscriptController {
       ...this.snapshot,
       cues: publication.cues.map((cue) => ({ ...cue })),
       identity: publication.identity ? { ...publication.identity } : null,
+      localSourceId: publication.localSourceId,
       title: publication.title,
       fingerprint: publication.fingerprint,
       rawVtt: publication.rawVtt,

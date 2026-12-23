@@ -10,6 +10,10 @@ import {
   normalizeLanguagePreference,
   type LanguagePreference,
 } from "@/lib/i18n/i18n"
+import {
+  createStorageAccessBoundary,
+  type LocalStorageAccessBoundary,
+} from "@/lib/runtime/storage-access-boundary"
 
 export type ThemePreference = "light" | "dark" | "system"
 
@@ -31,6 +35,21 @@ export type ProviderProfileView = ProviderProfile & {
 /** Compatibility name for existing UI projections; it never contains apiKey. */
 export type ProviderConfigRecord = ProviderProfileView
 
+/** Compare only the saved, non-secret configuration, before applying a per-Ask model override. */
+export function matchesDisplayedProvider(shown: ProviderProfileView, actual: ProviderProfileView) {
+  const destination = credentialDestinationOrNull(shown.baseUrl)
+  return destination !== null && destination === credentialDestinationOrNull(actual.baseUrl)
+    && shown.id === actual.id && shown.name === actual.name && shown.model === actual.model
+    && shown.generationTimeoutSec === actual.generationTimeoutSec
+    && shown.updatedAt === actual.updatedAt && shown.createdAt === actual.createdAt
+    && shown.isDefault === actual.isDefault && shown.hasApiKey === actual.hasApiKey
+}
+
+function effectiveDefault(profiles: ProviderProfile[], requested: unknown) {
+  return typeof requested === "string" && profiles.some(profile => profile.id === requested)
+    ? requested : profiles[0]?.id ?? null
+}
+
 export type ResolvedProvider = {
   profile: ProviderProfileView
   apiKey: string
@@ -48,10 +67,13 @@ export type ProviderCredentialDestinationConsent = {
 }
 
 export type ProviderCredentialRequest = ProviderCredentialDestinationConsent & {
+  displayedProvider?: ProviderProfileView
   allowDraftDestination?: boolean
   allowCredentialDestinationMismatch?: boolean
   consent?: ProviderCredentialDestinationConsent
 }
+
+export class ProviderConfigurationChanged extends Error {}
 
 export type ProviderCredentialRequestRunner = <T>(
   request: ProviderCredentialRequest,
@@ -131,6 +153,7 @@ export type SettingsStorageLockManager = {
 export type SettingsStorageOptions = {
   /** Pass null in tests to verify the explicit unavailable-lock failure path. */
   lockManager?: SettingsStorageLockManager | null
+  storageAccessBoundary?: LocalStorageAccessBoundary
 }
 
 const PROVIDER_SETTINGS_WRITE_LOCK = "yt-summarizer.settings.provider.write"
@@ -168,17 +191,46 @@ function createChromeStorageAdapter(): SettingsStorageAdapter {
 
   if (!storage) return createMemoryStorageAdapter()
 
-  return {
+  const boundary = createStorageAccessBoundary(storage)
+  const adapter: SettingsStorageAdapter = {
     get: async <T>(keys: string[]) => (await storage.get(keys)) as Partial<Record<string, T>>,
     set: async (values) => {
       await storage.set(values)
     },
     remove: async (keys) => {
       await storage.remove(keys)
-    }
+    },
   }
+  return createBoundaryProtectedSettingsAdapter(adapter, boundary)
 }
 
+const BOUNDARY_PROTECTED_SETTINGS_KEYS = new Set<string>([
+  SETTINGS_KEYS.providerSecrets,
+  SETTINGS_KEYS.legacyProviderConfigs,
+])
+
+function createBoundaryProtectedSettingsAdapter(
+  adapter: SettingsStorageAdapter,
+  boundary: LocalStorageAccessBoundary,
+): SettingsStorageAdapter {
+  return {
+    get: async <T>(keys: string[]) => {
+      if (keys.some((key) => BOUNDARY_PROTECTED_SETTINGS_KEYS.has(key))) {
+        await boundary.waitUntilRestricted()
+      }
+      return adapter.get<T>(keys)
+    },
+    set: async (values) => {
+      if (Object.keys(values).some((key) => BOUNDARY_PROTECTED_SETTINGS_KEYS.has(key))) {
+        await boundary.waitUntilRestricted()
+      }
+      await adapter.set(values)
+    },
+    // Removal is safe without reading or persisting a secret and remains available
+    // as a recovery path when the browser cannot confirm the access restriction.
+    remove: async (keys) => adapter.remove(keys),
+  }
+}
 function createMemoryStorageAdapter(): SettingsStorageAdapter {
   const store = new Map<string, StorageValue>()
 
@@ -216,7 +268,8 @@ function normalizeProfile(value: unknown): ProviderProfile | null {
     || typeof record.model !== "string" || !record.model.trim()
   ) return null
 
-  const now = new Date().toISOString()
+  // Legacy rows without dates must have a stable identity across display and dispatch.
+  const legacyDate = new Date(0).toISOString()
   const generationTimeoutSec = Number.isInteger(record.generationTimeoutSec)
     && Number(record.generationTimeoutSec) >= MIN_PROVIDER_GENERATION_TIMEOUT_SEC
     && Number(record.generationTimeoutSec) <= MAX_PROVIDER_GENERATION_TIMEOUT_SEC
@@ -228,8 +281,8 @@ function normalizeProfile(value: unknown): ProviderProfile | null {
     baseUrl: record.baseUrl.trim().replace(/\/+$/, ""),
     model: record.model.trim(),
     generationTimeoutSec,
-    createdAt: typeof record.createdAt === "string" ? record.createdAt : now,
-    updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : now,
+    createdAt: typeof record.createdAt === "string" ? record.createdAt : legacyDate,
+    updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : legacyDate,
   }
 }
 
@@ -338,6 +391,10 @@ export function createSettingsStorage(
   adapter = createChromeStorageAdapter(),
   options: SettingsStorageOptions = {},
 ) {
+  if (options.storageAccessBoundary) {
+    adapter = createBoundaryProtectedSettingsAdapter(adapter, options.storageAccessBoundary)
+  }
+
   let migrationPromise: Promise<void> | null = null
   const lockManager = options.lockManager === undefined
     ? (typeof navigator === "undefined" || !navigator.locks
@@ -454,12 +511,7 @@ export function createSettingsStorage(
     ])
     const profiles = normalizeProfiles(values[SETTINGS_KEYS.providerProfiles])
     const secrets = normalizeSecrets(values[SETTINGS_KEYS.providerSecrets])
-    const requestedDefault = typeof values[SETTINGS_KEYS.defaultProviderId] === "string"
-      ? String(values[SETTINGS_KEYS.defaultProviderId])
-      : null
-    const defaultProviderId = profiles.some((profile) => profile.id === requestedDefault)
-      ? requestedDefault
-      : profiles[0]?.id ?? null
+    const defaultProviderId = effectiveDefault(profiles, values[SETTINGS_KEYS.defaultProviderId])
 
     const providerConfigs = profiles.map((profile) => ({
       ...profile,
@@ -497,16 +549,21 @@ export function createSettingsStorage(
     const values = await adapter.get<unknown>([
       SETTINGS_KEYS.providerProfiles,
       SETTINGS_KEYS.providerSecrets,
+      SETTINGS_KEYS.defaultProviderId,
     ])
-    const profile = normalizeProfiles(values[SETTINGS_KEYS.providerProfiles])
-      .find((entry) => entry.id === request.providerId)
-    if (!profile) throw new Error("Provider profile was not found.")
+    const profiles = normalizeProfiles(values[SETTINGS_KEYS.providerProfiles])
+    const profile = profiles.find((entry) => entry.id === request.providerId)
+    if (!profile) throw new ProviderConfigurationChanged("Provider profile was not found.")
     const entry = normalizeSecretEntries(values[SETTINGS_KEYS.providerSecrets])
       .entries[request.providerId]
-    if (!entry) throw new Error("Provider API key is not configured.")
+    if (!entry) throw new ProviderConfigurationChanged("Provider API key is not configured.")
     if (entry.credentialRevision !== request.credentialRevision) {
-      throw new Error("Provider credentials changed after destination confirmation.")
+      throw new ProviderConfigurationChanged("Provider credentials changed after destination confirmation.")
     }
+    if (request.displayedProvider && !matchesDisplayedProvider(request.displayedProvider, {
+      ...profile, hasApiKey: true,
+      isDefault: effectiveDefault(profiles, values[SETTINGS_KEYS.defaultProviderId]) === profile.id,
+    })) throw new ProviderConfigurationChanged("Provider configuration changed before the request started.")
 
     const targetBaseUrl = normalizeProviderCredentialDestination(request.targetBaseUrl)
     if (entry.credentialBaseUrl !== targetBaseUrl) {
@@ -585,7 +642,8 @@ export function createSettingsStorage(
     },
     async saveProviderProfile(
       input: Omit<ProviderProfile, "createdAt" | "updatedAt" | "generationTimeoutSec"> &
-        Partial<Pick<ProviderProfile, "createdAt" | "updatedAt" | "generationTimeoutSec">>,
+        Partial<Pick<ProviderProfile, "createdAt" | "updatedAt" | "generationTimeoutSec">> &
+        { makeDefault?: boolean },
       apiKey?: string,
       credentialDestinationConsent?: ProviderCredentialDestinationConsent,
     ): Promise<ProviderProfileView> {
@@ -608,7 +666,7 @@ export function createSettingsStorage(
         ].map(({ id, name, baseUrl, model, generationTimeoutSec, createdAt, updatedAt }) => ({
           id, name, baseUrl, model, generationTimeoutSec, createdAt, updatedAt,
         }))
-        const defaultProviderId = snapshot.defaultProviderId ?? profile.id
+        const defaultProviderId = input.makeDefault ? profile.id : snapshot.defaultProviderId ?? profile.id
         const secrets = await readSecretEntriesCurrent()
         const credentialBaseUrl = credentialDestinationOrNull(profile.baseUrl)
         let shouldWriteSecrets = apiKey !== undefined
@@ -658,7 +716,11 @@ export function createSettingsStorage(
         const secrets = await readSecretEntriesCurrent()
         delete secrets[providerId]
         await writeProfiles(profiles, defaultProviderId, secrets)
-        return (await readSnapshotCurrent()).providerConfigs
+        return profiles.map((profile) => ({
+          ...profile,
+          isDefault: profile.id === defaultProviderId,
+          hasApiKey: Boolean(secrets[profile.id]),
+        }))
       })
     },
     async setDefaultProviderId(providerId: string | null) {
@@ -711,14 +773,12 @@ export function createSettingsStorage(
         SETTINGS_KEYS.providerSecrets,
         SETTINGS_KEYS.defaultProviderId,
       ])
-      const profile = normalizeProfiles(values[SETTINGS_KEYS.providerProfiles])
-        .find((entry) => entry.id === providerId)
+      const profiles = normalizeProfiles(values[SETTINGS_KEYS.providerProfiles])
+      const profile = profiles.find((entry) => entry.id === providerId)
       if (!profile) throw new Error("Provider profile was not found.")
       const entry = normalizeSecretEntries(values[SETTINGS_KEYS.providerSecrets]).entries[providerId]
       if (!entry) throw new Error("Provider API key is not configured.")
-      const requestedDefault = typeof values[SETTINGS_KEYS.defaultProviderId] === "string"
-        ? String(values[SETTINGS_KEYS.defaultProviderId])
-        : null
+      const requestedDefault = effectiveDefault(profiles, values[SETTINGS_KEYS.defaultProviderId])
       return {
         profile: {
           ...profile,

@@ -1,5 +1,6 @@
 export type DestructiveAction =
   | "delete-analysis-run"
+  | "delete-local-source"
   | "delete-video-data"
   | "clear-conversations"
   | "clear-transcript-cache"
@@ -8,6 +9,7 @@ export type DestructiveAction =
   | "clear-all"
 
 export type DestructiveOperationTarget = {
+  localSourceId?: string
   analysisRunId?: string
   contentKey?: string
 }
@@ -38,6 +40,7 @@ export type DestructiveCoordinatorSerialization = {
 
 export type DestructiveMutation =
   | { type: "delete-analysis-run"; analysisRunId: string }
+  | { type: "delete-local-source"; contentKey:string; localSourceId:string }
   | { type: "delete-video-data"; contentKey: string }
   | { type: "clear-conversations" }
   | { type: "clear-transcript-cache" }
@@ -81,6 +84,7 @@ const ADMISSION_LOCK_NAME = "video-summary-assistant:task-admission:v1"
 const ACTIVE_TASK_LOCK_PREFIX = "video-summary-assistant:active-task:v1:"
 const ACTIONS: DestructiveAction[] = [
   "delete-analysis-run",
+  "delete-local-source",
   "delete-video-data",
   "clear-conversations",
   "clear-transcript-cache",
@@ -238,6 +242,7 @@ function isTaskSnapshot(value: unknown): value is DestructiveTaskSnapshot {
 function isMutation(value: unknown): value is DestructiveMutation {
   if (!isRecord(value) || typeof value.type !== "string") return false
   if (value.type === "delete-analysis-run") return typeof value.analysisRunId === "string"
+  if (value.type === "delete-local-source") return typeof value.contentKey === "string" && typeof value.localSourceId === "string"
   if (value.type === "delete-video-data") return typeof value.contentKey === "string"
   return value.type === "clear-conversations"
     || value.type === "clear-transcript-cache"
@@ -462,6 +467,10 @@ export function mutationForAction(
   if (action === "delete-analysis-run") {
     if (!target.analysisRunId) throw new Error("An analysis run identity is required.")
     return { type: action, analysisRunId: target.analysisRunId }
+  }
+  if (action === "delete-local-source") {
+    if (!target.contentKey || !target.localSourceId) throw new Error("Missing local source")
+    return {type:action,contentKey:target.contentKey,localSourceId:target.localSourceId}
   }
   if (action === "delete-video-data") {
     if (!target.contentKey) throw new Error("A video content identity is required.")

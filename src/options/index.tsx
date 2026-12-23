@@ -1,5 +1,7 @@
 import "@/styles/globals.css"
 
+import { AiConsentProvider } from "@/features/ai-consent/components/ai-consent-provider"
+import { AiConsentSettingsCard } from "@/features/ai-consent/components/ai-consent-settings-card"
 import { Badge } from "@/components/ui/badge"
 import {
   InputGroup,
@@ -80,12 +82,21 @@ function OptionsPageContent() {
         : settingsTabs,
     [normalizedQuery, settingsTabs]
   )
+  const providerSettingsActive = activeTab === "provider"
+    && matchingTabs.some((tab) => tab.value === "provider")
 
   useEffect(() => {
     if (matchingTabs.length > 0 && !matchingTabs.some((tab) => tab.value === activeTab)) {
       setActiveTab(matchingTabs[0].value)
     }
   }, [activeTab, matchingTabs])
+
+  useEffect(() => {
+    if (!providerSettingsActive) {
+      setSelectedProvider(null)
+      setConnectionStatus(null)
+    }
+  }, [providerSettingsActive])
 
   return (
     <ExtensionProviders surface="options">
@@ -138,15 +149,17 @@ function OptionsPageContent() {
             {matchingTabs.length > 0 ? (
               <>
                 <TabsContent value="provider" className="mt-4 flex flex-col gap-4">
+                  <AiConsentSettingsCard />
                   <ProviderForm
+                    active={providerSettingsActive}
                     connectionStatus={connectionStatus}
                     onSelectedProviderChange={setSelectedProvider}
                     refreshToken={refreshToken}
                   />
                   <ConnectionTest
                     onStatusChange={setConnectionStatus}
-                    provider={selectedProvider}
-                    status={connectionStatus}
+                    provider={providerSettingsActive ? selectedProvider : null}
+                    status={providerSettingsActive ? connectionStatus : null}
                   />
                 </TabsContent>
 
@@ -183,7 +196,9 @@ function OptionsPageContent() {
 export default function OptionsPage() {
   return (
     <I18nProvider>
-      <OptionsPageContent />
+      <AiConsentProvider>
+        <OptionsPageContent />
+      </AiConsentProvider>
     </I18nProvider>
   )
 }

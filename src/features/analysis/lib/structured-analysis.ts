@@ -43,6 +43,7 @@ export class AnalysisAbortedError extends Error {
  */
 export type StructuredAnalysisContext = {
   transcript: {
+    videoId?: string | null
     cues: TranscriptCue[]
     durationSec?: number | null
   }
@@ -111,6 +112,7 @@ export async function requestStructuredAnalysis(input: {
     throwIfAborted(signal)
     repairAttempted = true
     const repairPrompt = buildVideoAnalysisRepairPrompt({
+      document: input.options.transcript.videoId === null,
       originalTask: input.prompt.userPrompt,
       validationError: initialError,
       previousResponse: rawResponse,

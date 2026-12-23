@@ -1,4 +1,5 @@
-import { db, withDatabaseTransaction } from "@/lib/db"
+import { db } from "@/lib/db"
+import { hasMatchingRun } from "@/lib/db/run-association"
 import { runWriteWithQuotaGuard } from "@/lib/db/errors"
 import type { DatabaseSchema } from "@/lib/db/schema"
 import {
@@ -49,7 +50,9 @@ export function createQaConversationRepository(
   options: QaConversationRepositoryOptions = {}
 ) {
   const now = options.now ?? (() => new Date())
-  const runTransaction = options.runTransaction ?? withDatabaseTransaction
+  const runTransaction: QaConversationRepositoryOptions["runTransaction"] = options.runTransaction ??
+    ((mode, tables, callback) => database.transaction(mode, tables, callback))
+  const threadTables: (keyof DatabaseSchema)[] = ["qaThreads", "analysisRuns", "localTranscripts"]
   const threads = (database as typeof database & { qaThreads?: typeof database.qaThreads }).qaThreads
   const messages = (database as typeof database & { qaMessages?: typeof database.qaMessages }).qaMessages
 
@@ -69,8 +72,19 @@ export function createQaConversationRepository(
     })
   }
 
+  async function readThread(threadId: string) {
+    const thread = qaThreadSchema.safeParse(await threads?.get(threadId)).data
+    return thread && await hasMatchingRun(database, thread) ? thread : null
+  }
+
+  async function threadMessages(thread: QaThreadEntity) {
+    return (await readMessages())
+      .filter(row => row.threadId === thread.id && row.localSourceId === thread.localSourceId)
+      .sort((left, right) => left.sequence - right.sequence || left.createdAt.localeCompare(right.createdAt))
+  }
+
   return {
-    async createQaThread(input: CreateQaThreadInput) {
+    async createQaThread(input: CreateQaThreadInput, canWrite?: () => boolean) {
       const createdAt = input.createdAt ?? now().toISOString()
       const parsed = qaThreadSchema.parse({
         ...input,
@@ -78,38 +92,41 @@ export function createQaConversationRepository(
         createdAt,
         updatedAt: input.updatedAt ?? createdAt,
       })
-      if (!threads) return parsed
-      return runWriteWithQuotaGuard(async () => {
-        await threads.put(parsed)
+      if (!threads) {
+        if (parsed.localSourceId !== undefined) throw new Error("Local Ask storage unavailable")
         return parsed
-      })
+      }
+      return runWriteWithQuotaGuard(() => runTransaction("rw", threadTables, async () => {
+        if (!await hasMatchingRun(database, parsed)) throw new Error("Ask thread analysis mismatch")
+        const existing = await threads.get(parsed.id)
+        if (existing && (existing.analysisRunId !== parsed.analysisRunId || existing.localSourceId !== parsed.localSourceId ||
+          existing.contentKey !== parsed.contentKey || existing.transcriptFingerprint !== parsed.transcriptFingerprint)) {
+          throw new Error("Cannot reassign an Ask thread")
+        }
+        await threads.put(parsed)
+        if (canWrite && !canWrite()) throw new Error("Ask write cancelled")
+        return parsed
+      }))
     },
 
     async listQaThreadsForVideo(contentKey: string, analysisRunId?: string) {
-      const rows = (await readThreads()).filter((row) => (
-        row.contentKey === contentKey && (!analysisRunId || row.analysisRunId === analysisRunId)
-      ))
-      return rows.sort(sortNewest)
+      return runTransaction("r", threadTables, async () => {
+        const rows = (await readThreads()).filter(row =>
+          row.contentKey === contentKey && (!analysisRunId || row.analysisRunId === analysisRunId))
+        const valid = await Promise.all(rows.map(row => hasMatchingRun(database, row)))
+        return rows.filter((_, index) => valid[index]).sort(sortNewest)
+      })
     },
 
     async getQaThread(threadId: string) {
-      if (!threads) return null
-      const row = await threads.get(threadId)
-      if (!row) return null
-      try { return qaThreadSchema.parse(row) } catch { return null }
+      return runTransaction("r", threadTables, () => readThread(threadId))
     },
 
-    async updateQaThreadProviderIdentity(input: UpdateQaThreadProviderIdentityInput) {
+    async updateQaThreadProviderIdentity(input: UpdateQaThreadProviderIdentityInput, canWrite?: () => boolean) {
       if (!threads) return null
-      return runWriteWithQuotaGuard(async () => runTransaction("rw", ["qaThreads"], async () => {
-        const row = await threads.get(input.threadId)
-        if (!row) return null
-        let thread: QaThreadEntity
-        try {
-          thread = qaThreadSchema.parse(row)
-        } catch {
-          return null
-        }
+      return runWriteWithQuotaGuard(async () => runTransaction("rw", threadTables, async () => {
+        const thread = await readThread(input.threadId)
+        if (!thread) return null
         if (
           thread.providerProfileId !== input.expectedIdentity.providerProfileId
           || thread.providerBaseUrl !== input.expectedIdentity.providerBaseUrl
@@ -118,10 +135,13 @@ export function createQaConversationRepository(
 
         const updated = qaThreadSchema.parse({
           ...thread,
-          ...input.identity,
+          providerProfileId: input.identity.providerProfileId,
+          providerBaseUrl: input.identity.providerBaseUrl,
+          providerModel: input.identity.providerModel,
           updatedAt: now().toISOString(),
         })
         await threads.put(updated)
+        if (canWrite && !canWrite()) throw new Error("Ask write cancelled")
         return updated
       }))
     },
@@ -131,13 +151,15 @@ export function createQaConversationRepository(
     },
 
     async listQaMessages(threadId: string) {
-      return (await readMessages())
-        .filter((row) => row.threadId === threadId)
-        .sort((left, right) => left.sequence - right.sequence || left.createdAt.localeCompare(right.createdAt))
+      return runTransaction("r", [...threadTables, "qaMessages"], async () => {
+        const thread = await readThread(threadId)
+        return thread ? threadMessages(thread) : []
+      })
     },
 
-    async appendQaMessage(input: AppendQaMessageInput) {
+    async appendQaMessage(input: AppendQaMessageInput, canWrite?: () => boolean) {
       if (!messages || !threads) {
+        if (input.localSourceId !== undefined) throw new Error("Local Ask storage unavailable")
         const fallback = qaMessageSchema.parse({
           ...input,
           id: input.id ?? crypto.randomUUID(),
@@ -146,10 +168,11 @@ export function createQaConversationRepository(
         })
         return fallback
       }
-      return runWriteWithQuotaGuard(async () => runTransaction("rw", ["qaThreads", "qaMessages"], async () => {
-        const thread = await threads.get(input.threadId)
+      return runWriteWithQuotaGuard(async () => runTransaction("rw", [...threadTables, "qaMessages"], async () => {
+        const thread = await readThread(input.threadId)
         if (!thread) throw new Error("Cannot append a message to a missing Ask Video thread.")
-        const existing = await this.listQaMessages(input.threadId)
+        if (thread.localSourceId !== input.localSourceId) throw new Error("Ask message source mismatch")
+        const existing = await threadMessages(thread)
         const sequence = input.sequence ?? (existing.at(-1)?.sequence ?? -1) + 1
         const message = qaMessageSchema.parse({
           ...input,
@@ -157,9 +180,14 @@ export function createQaConversationRepository(
           sequence,
           createdAt: input.createdAt ?? now().toISOString(),
         })
+        const prior = input.id && await messages.get(input.id)
+        if (prior && (prior.threadId !== thread.id || prior.localSourceId !== thread.localSourceId)) {
+          throw new Error("Cannot reassign an Ask message")
+        }
         await messages.put(message)
         const updatedAt = now().toISOString()
-        await threads.put({ ...qaThreadSchema.parse(thread), updatedAt })
+        await threads.put({ ...thread, updatedAt })
+        if (canWrite && !canWrite()) throw new Error("Ask write cancelled")
         return message
       }))
     },

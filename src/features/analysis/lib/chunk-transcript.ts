@@ -1,3 +1,4 @@
+import { getTranscriptBounds } from "./transcript-time"
 import type { TranscriptCue } from "@/features/transcript/lib/transcript-schema"
 
 export type TranscriptChunk = {
@@ -23,14 +24,10 @@ export function createTranscriptChunkCueRanges(chunks: TranscriptChunk[]): Array
 }
 
 export function createTranscriptChunk(index: number, cues: TranscriptCue[]): TranscriptChunk {
-  const firstCue = cues[0]
-  const lastCue = cues[cues.length - 1]
-
   return {
     id: `chunk-${index + 1}`,
     index,
-    startSec: firstCue.startSec,
-    endSec: lastCue.endSec,
+    ...getTranscriptBounds(cues),
     cues,
     text: cues.map((cue) => cue.text).join("\n")
   }

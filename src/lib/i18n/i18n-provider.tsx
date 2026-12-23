@@ -19,6 +19,7 @@ import {
   type TranslationParams,
 } from "./i18n"
 import type { TranslationKey } from "./en"
+import { translateDocument } from "./document-copy"
 
 type I18nContextValue = {
   locale: AppLocale
@@ -127,7 +128,7 @@ function subscribeToLanguageChanges(listener: PreferenceChangeListener) {
   return () => storageArea.onChanged.removeListener(handleStorageChange)
 }
 
-export function I18nProvider({ children }: PropsWithChildren) {
+export function I18nProvider({ children, standalone = false }: PropsWithChildren<{ standalone?: boolean }>) {
   const [preference, setPreferenceState] = useState<LanguagePreference>("auto")
   const [locale, setLocale] = useState<AppLocale>(() => resolveLocale("auto"))
   const synchronizerRef = useRef<ReturnType<typeof createI18nPreferenceSynchronizer> | null>(null)
@@ -171,9 +172,9 @@ export function I18nProvider({ children }: PropsWithChildren) {
   const value = useMemo<I18nContextValue>(() => ({
     locale,
     preference,
-    t: (key, params) => translate(locale, key, params),
+    t: (key, params) => (standalone ? translateDocument : translate)(locale, key, params),
     setPreference,
-  }), [locale, preference, setPreference])
+  }), [locale, preference, setPreference, standalone])
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>
 }

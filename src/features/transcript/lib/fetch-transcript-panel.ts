@@ -6,7 +6,7 @@ import {
   type TranscriptTrack,
 } from "./transcript-schema"
 
-import { pickTranscriptTrack } from "./fetch-vtt"
+import { createYouTubeTerminalHttpError, pickTranscriptTrack } from "./fetch-vtt"
 
 const DEFAULT_LANGUAGE = "en"
 const TRANSCRIPT_FALLBACK_DURATION_MS = 1_000
@@ -56,6 +56,8 @@ export async function fetchTranscriptPanel({
   })
 
   if (!response.ok) {
+    const terminalError = createYouTubeTerminalHttpError(response.status)
+    if (terminalError) return { ok: false, error: terminalError }
     return unsupported(
       "transcript_request_failed",
       `Transcript panel request failed: ${response.status} ${response.statusText}`,

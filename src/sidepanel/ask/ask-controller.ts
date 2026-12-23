@@ -1,14 +1,25 @@
+import { withAiConsentForLocalWrite } from "@/features/ai-consent/lib/ai-consent"
 import type { AskVideoAnswer, VideoAnalysis } from "@/features/analysis/lib/analysis-schema"
+import { HARD_REPAIR_THRESHOLD_SEC, planAskContext } from "@/features/analysis/lib/ask-video"
+import { ASK_CONTEXT_STRATEGY_VERSION } from "@/features/analysis/lib/ask-context"
 import type { AskTaskSnapshot } from "@/features/analysis/lib/ask-task-controller"
 import {
-  boundQaConversationContext,
+  groundQaConversationContext,
+  selectQaHistoryCandidates,
+  type QaHistoryCandidate,
   computeBoundedConversationContextFingerprint,
   type QaConversationContextMessage,
 } from "@/features/analysis/lib/qa-conversation-context"
 import type { TranscriptSegment } from "@/features/platform/types"
+import { isDocumentKey } from "@/features/transcript/lib/document"
 import type { ResolvedProvider } from "@/features/settings/lib/settings-storage"
 import {
+  canonicalJson,
+  canonicalTranscriptCues,
   computeQaCacheKey,
+  isLocalSourceId,
+  normalizeCacheBaseUrl,
+  sha256Hex,
   VIDEO_QA_PROMPT_VERSION,
   VIDEO_QA_SCHEMA_VERSION,
 } from "@/lib/persistence/cache-identity"
@@ -20,6 +31,7 @@ import type {
 import { normalizeProviderCredentialDestination } from "@/features/settings/lib/provider-schema"
 import {
   isExactCredentialDestinationConsent,
+  matchesDisplayedProvider,
   type ProviderCredentialDestinationConsent,
 } from "@/features/settings/lib/settings-storage"
 import type {
@@ -33,16 +45,33 @@ import {
   matchesQaThreadIdentity,
 } from "@/sidepanel/lib/ask-conversation-identity"
 import {
+  type AskTranscriptIdentity,
   filterQaThreadsByTranscript,
   resolveAskTranscriptFingerprint,
   resolveAskTranscriptRequestIdentity,
 } from "@/sidepanel/lib/ask-transcript-identity"
 
+const DOCUMENT_QA_PROMPT_VERSION = "document-qa-v1"
+
+function askPromptVersion(contentKey: string) {
+  return isDocumentKey(contentKey) ? DOCUMENT_QA_PROMPT_VERSION : VIDEO_QA_PROMPT_VERSION
+}
+
+function validAskSource(source: Pick<QaThreadEntity, "contentKey" | "localSourceId" | "platform" | "videoId" | "partId">) {
+  const { contentKey, localSourceId, platform, videoId, partId } = source
+  if (contentKey.startsWith("document:")) {
+    return isDocumentKey(contentKey) && isLocalSourceId(localSourceId)
+      && platform === null && videoId === null && partId === null
+  }
+  return platform != null && videoId != null && (localSourceId === undefined || isLocalSourceId(localSourceId))
+}
+
 /** New-thread payload the Ask thread boundary persists. */
 export type CreateAskThreadInput = {
+  localSourceId?: string
   contentKey: string
   platform: QaThreadEntity["platform"]
-  videoId: string
+  videoId: string | null
   partId: string | null
   title: string
   analysisRunId: string
@@ -54,6 +83,7 @@ export type CreateAskThreadInput = {
 
 /** Narrow pre-task user message the Ask turn boundary persists. */
 export type AskUserMessageInput = {
+  localSourceId?: string
   threadId: string
   role: "user"
   content: string
@@ -61,12 +91,15 @@ export type AskUserMessageInput = {
 
 /** Narrow assistant message the Ask execution boundary persists. */
 export type AskAssistantMessageInput = {
+  localSourceId?: string
   threadId: string
   role: "assistant"
+  replyToUserMessageId: string
   content: string
   citations: AskVideoAnswer["citations"]
   suggestedJumps: AskVideoAnswer["suggestedJumps"]
   followUps: AskVideoAnswer["followUps"]
+  contextLimited?: boolean
 }
 
 /**
@@ -75,10 +108,11 @@ export type AskAssistantMessageInput = {
  */
 export type AskVideoExecutionInput = {
   provider: AskProviderRequest
+  consentRevision?: string
   credentialRequestGuard?: ProviderCredentialRequestGuard
   question: string
   transcript: {
-    videoId: string
+    videoId: string | null
     title: string | null
     cues: TranscriptSegment[]
   }
@@ -101,18 +135,18 @@ export type AskControllerDependencies = {
   getQaThread: (threadId: string) => Promise<QaThreadEntity | null>
   listQaMessages: (threadId: string) => Promise<QaMessageEntity[]>
   deleteQaThread: (threadId: string) => Promise<void>
-  createQaThread: (input: CreateAskThreadInput) => Promise<QaThreadEntity>
+  createQaThread: (input: CreateAskThreadInput, canWrite?: () => boolean) => Promise<QaThreadEntity>
   updateQaThreadProviderIdentity: (
-    input: UpdateAskThreadProviderIdentityInput,
+    input: UpdateAskThreadProviderIdentityInput, canWrite?: () => boolean,
   ) => Promise<QaThreadEntity | null>
   resolveProvider: (providerId: string) => Promise<ResolvedProvider>
   withAuthorizedProviderCredential: ProviderCredentialAuthorizationRunner
   runWithProviderCredential?: ProviderCredentialRequestRunner
-  appendQaMessage: (input: AskUserMessageInput) => Promise<QaMessageEntity>
+  appendQaMessage: (input: AskUserMessageInput, canWrite?: () => boolean) => Promise<QaMessageEntity>
   getQaAnswer: (cacheKey: string) => Promise<QaAnswerEntity | null>
-  saveQaAnswer: (input: QaAnswerEntity) => Promise<unknown>
+  saveQaAnswer: (input: QaAnswerEntity, canWrite?: () => boolean) => Promise<unknown>
   runAskVideo: (input: AskVideoExecutionInput) => Promise<{ answer: AskVideoAnswer }>
-  appendAssistantMessage: (input: AskAssistantMessageInput) => Promise<QaMessageEntity>
+  appendAssistantMessage: (input: AskAssistantMessageInput, canWrite?: () => boolean) => Promise<QaMessageEntity>
   now?: () => string
 }
 
@@ -132,6 +166,7 @@ export type AskOpenedThread = {
 }
 
 export type AskRestoreConversationRequest = {
+  localSourceId?: string
   contentKey: string
   analysisRunId: string | null | undefined
   transcriptFingerprint?: string | null
@@ -139,6 +174,7 @@ export type AskRestoreConversationRequest = {
 }
 
 export type AskOpenThreadRequest = {
+  localSourceId?: string
   threadId: string
   contentKey: string | null | undefined
   analysisRunId: string | null | undefined
@@ -169,15 +205,18 @@ export type AskOpenThreadResult =
 export type AskDeleteThreadResult = { kind: "deleted" }
 
 export type AskExecutionThreadRequest = {
+  consentRevision: string
+  localSourceId?: string
   requestedThreadId: string | null
   contentKey: string
   analysisRunId: string
   transcriptFingerprint: string
   platform: QaThreadEntity["platform"]
-  videoId: string
+  videoId: string | null
   partId: string | null
   question: string
   selectedProviderId: string
+  displayedProvider?: ResolvedProvider["profile"]
   selectedModel?: string
   providerMigrationConsent?: AskProviderMigrationConsent
   credentialDestinationConsent?: ProviderCredentialDestinationConsent
@@ -207,6 +246,7 @@ export type UpdateAskThreadProviderIdentityInput = {
  * React state, a controller snapshot, a task snapshot, or persistence.
  */
 export type AskProviderRequest = {
+  displayedProvider?: ResolvedProvider["profile"]
   baseUrl: string
   apiKey: string
   model: string
@@ -253,6 +293,7 @@ function isExactAskProviderMigrationConsent(
 }
 
 export type AskExecutionThreadResult =
+  | { kind: "provider-changed" }
   | { kind: "stale" }
   | {
       kind: "credential-mismatch"
@@ -277,16 +318,18 @@ export const ASK_THREAD_PROVIDER_UNAVAILABLE_MESSAGE =
   "The current provider is unavailable. Select an available provider or start a new chat."
 
 export type AskExecutionTurnRequest = {
+  consentRevision: string
+  localSourceId?: string
+  isCurrent?: () => boolean
   threadId: string
   question: string
 }
 
 /**
- * Bounded provider history built from messages persisted before the current
- * question, plus the user message that was just appended.
+ * Prior pairs retain their citations until the transcript is available.
  */
 export type AskExecutionTurnResult = {
-  conversationHistory: QaConversationContextMessage[]
+  conversationHistory: { userMessageId: string; candidates: QaHistoryCandidate[] }
   userMessage: QaMessageEntity
 }
 
@@ -296,6 +339,7 @@ export type AskExecutionTurnResult = {
  * this snapshot; it never starts, observes, or cancels the task itself.
  */
 export type AskExecutionTaskInputRequest = {
+  localSourceId?: string
   thread: QaThreadEntity
 
   requestedContentKey: string
@@ -306,14 +350,14 @@ export type AskExecutionTaskInputRequest = {
   /** Transient execution capability; never persisted or published. */
   providerRequest: AskProviderRequest
 
-  platform: "youtube" | "bilibili"
-  videoId: string
+  platform: QaThreadEntity["platform"]
+  videoId: string | null
   partId: string | null
-  videoTitle: string
+  videoTitle: string | null
   analysis: VideoAnalysis
 
   transcriptCues: TranscriptSegment[]
-  conversationHistory: QaConversationContextMessage[]
+  conversationHistory: AskExecutionTurnResult["conversationHistory"]
 }
 
 /**
@@ -323,7 +367,7 @@ export type AskExecutionTaskInputRequest = {
  */
 export type AskExecutionTaskInputResult = {
   qaCacheKey: string
-  taskSnapshot: Omit<AskTaskSnapshot, "taskId" | "startedAt">
+  taskSnapshot: Omit<AskTaskSnapshot, "taskId" | "startedAt"> & { userMessageId: string }
   providerRequest: AskProviderRequest
   taskAnalysis: VideoAnalysis
   taskTranscriptCues: TranscriptSegment[]
@@ -335,15 +379,11 @@ export type AskExecutionTaskInputResult = {
  * step plus the task lifecycle capabilities the root still owns. The controller
  * consumes these; it never starts, observes, or cancels the task.
  */
-export type AskExecutionTaskRequest = {
-  qaCacheKey: string
-  taskSnapshot: Omit<AskTaskSnapshot, "taskId" | "startedAt">
-  providerRequest: AskProviderRequest
-  taskAnalysis: VideoAnalysis
-  taskTranscriptCues: TranscriptSegment[]
-  taskConversationHistory: QaConversationContextMessage[]
+export type AskExecutionTaskRequest = AskExecutionTaskInputResult & {
+  consentRevision: string
   signal: AbortSignal
   isTaskCurrent: () => boolean
+  verifyDispatch?: () => Promise<void>
   setPhase: (phase: "repairing" | "finalizing") => void
 }
 
@@ -358,9 +398,7 @@ export type AskExecutionTaskResult = {
  * controller owns only the domain resolution, never the load epoch, the
  * generation, or the React state around it.
  */
-export type AskExecutionTranscriptIdentityRequest = {
-  analysisFingerprint: string | null | undefined
-  currentFingerprint: string | null | undefined
+export type AskExecutionTranscriptIdentityRequest = AskTranscriptIdentity & {
   transcriptCues: TranscriptSegment[]
   contentMatches: boolean
 }
@@ -466,10 +504,15 @@ export function createAskController(dependencies: AskControllerDependencies): As
     return { threads: [], currentThreadId: null, messages: [], answer: null }
   }
 
+  async function readSourceMessages(threadId: string, localSourceId?: string) {
+    return (await listQaMessages(threadId)).filter(message => message.localSourceId === localSourceId
+      && message.threadId === threadId)
+  }
+
   async function restoreConversation(
     request: AskRestoreConversationRequest,
   ): Promise<AskRestoreConversationResult> {
-    const { contentKey, analysisRunId, transcriptFingerprint, isCurrent } = request
+    const { contentKey, analysisRunId, transcriptFingerprint, localSourceId, isCurrent } = request
     if (!analysisRunId) {
       if (!isCurrent()) return { kind: "stale" }
       return { kind: "ready", snapshot: createEmptySnapshot() }
@@ -477,9 +520,10 @@ export function createAskController(dependencies: AskControllerDependencies): As
     const threads = filterQaThreadsByTranscript(
       await listQaThreadsForVideo(contentKey, analysisRunId),
       transcriptFingerprint ?? null,
-    )
+      localSourceId,
+    ).filter(thread => thread.contentKey === contentKey && thread.analysisRunId === analysisRunId && validAskSource(thread))
     const current = threads[0] ?? null
-    const messages = current ? await listQaMessages(current.id) : []
+    const messages = current ? await readSourceMessages(current.id, localSourceId) : []
     if (!isCurrent()) return { kind: "stale" }
     return {
       kind: "ready",
@@ -496,7 +540,7 @@ export function createAskController(dependencies: AskControllerDependencies): As
     const { threadId, contentKey, analysisRunId, transcriptFingerprint, isCurrent } = request
     const thread = await getQaThread(threadId)
     if (!thread) return { kind: "mismatch", reason: "missing-thread" }
-    if (thread.contentKey !== contentKey) {
+    if (thread.contentKey !== contentKey || !validAskSource(thread)) {
       return { kind: "mismatch", reason: "content-key-mismatch" }
     }
     if (thread.analysisRunId !== analysisRunId) {
@@ -505,10 +549,10 @@ export function createAskController(dependencies: AskControllerDependencies): As
     if (!transcriptFingerprint) {
       return { kind: "mismatch", reason: "transcript-fingerprint-missing" }
     }
-    if (thread.transcriptFingerprint !== transcriptFingerprint) {
+    if (thread.localSourceId !== request.localSourceId || thread.transcriptFingerprint !== transcriptFingerprint) {
       return { kind: "mismatch", reason: "transcript-fingerprint-mismatch" }
     }
-    const messages = await listQaMessages(threadId)
+    const messages = await readSourceMessages(threadId, request.localSourceId)
     if (!isCurrent()) return { kind: "stale" }
     return {
       kind: "ready",
@@ -528,6 +572,7 @@ export function createAskController(dependencies: AskControllerDependencies): As
   ): Promise<AskExecutionThreadResult> {
     const {
       requestedThreadId,
+      localSourceId,
       contentKey,
       analysisRunId,
       transcriptFingerprint,
@@ -538,12 +583,11 @@ export function createAskController(dependencies: AskControllerDependencies): As
       selectedProviderId,
       isCurrent,
     } = request
+    if (!validAskSource(request)) return { kind: "stale" }
     let thread = requestedThreadId ? await getQaThread(requestedThreadId) : null
-    const canReuseThread = matchesQaThreadIdentity(thread, {
-      contentKey,
-      analysisRunId,
-      transcriptFingerprint,
-    })
+    if (thread && !validAskSource(thread)) return { kind: "stale" }
+    const identity = { contentKey, analysisRunId, transcriptFingerprint }
+    const canReuseThread = thread?.localSourceId === localSourceId && matchesQaThreadIdentity(thread, identity)
 
     // First currentness guard: after the thread read and the reuse decision,
     // before any provider resolution or new-thread creation.
@@ -554,8 +598,14 @@ export function createAskController(dependencies: AskControllerDependencies): As
     try {
       resolvedProvider = await resolveProvider(selectedProviderId)
     } catch (error) {
+      if (!isCurrent()) return { kind: "stale" }
+      if (request.displayedProvider) return { kind: "provider-changed" }
       if (canReuseThread) throw new Error(ASK_THREAD_PROVIDER_UNAVAILABLE_MESSAGE)
       throw error
+    }
+    if (!isCurrent()) return { kind: "stale" }
+    if (request.displayedProvider && !matchesDisplayedProvider(request.displayedProvider, resolvedProvider.profile)) {
+      return { kind: "provider-changed" }
     }
     const selectedModel = request.selectedModel?.trim()
     if (selectedModel) {
@@ -564,10 +614,6 @@ export function createAskController(dependencies: AskControllerDependencies): As
         profile: { ...resolvedProvider.profile, model: selectedModel },
       }
     }
-
-    // Provider selection and storage reads are asynchronous. A stale Ask must
-    // not prompt, migrate a thread, or start a request.
-    if (!isCurrent()) return { kind: "stale" }
 
     if (canReuseThread && thread) {
       const sourceBaseUrl = normalizeProviderCredentialDestination(thread.providerBaseUrl)
@@ -628,7 +674,7 @@ export function createAskController(dependencies: AskControllerDependencies): As
             providerModel: thread.providerModel,
           },
           identity,
-        })
+        }, isCurrent)
         const credentialDestinationConsent: ProviderCredentialDestinationConsent = {
           providerId: resolvedProvider.profile.id,
           sourceBaseUrl: resolvedProvider.credentialBaseUrl,
@@ -638,6 +684,7 @@ export function createAskController(dependencies: AskControllerDependencies): As
         const credentialDestinationChanged =
           resolvedProvider.credentialBaseUrl !== targetBaseUrl
         const authorizationRequest: ProviderCredentialRequest = {
+          displayedProvider: request.displayedProvider,
           ...credentialDestinationConsent,
           ...(credentialDestinationChanged
             ? {
@@ -646,12 +693,11 @@ export function createAskController(dependencies: AskControllerDependencies): As
               }
             : {}),
         }
-        const updated = await dependencies.withAuthorizedProviderCredential(
-          authorizationRequest,
-          () => {
+        const updated = await withAiConsentForLocalWrite(request.consentRevision, () =>
+          dependencies.withAuthorizedProviderCredential(authorizationRequest, () => {
             if (!isCurrent()) return Promise.resolve(null)
             return updateIdentity()
-          },
+          }),
         )
         if (!updated) return { kind: "stale" }
         thread = updated
@@ -684,7 +730,8 @@ export function createAskController(dependencies: AskControllerDependencies): As
           },
         }
       }
-      thread = await createQaThread({
+      thread = await withAiConsentForLocalWrite(request.consentRevision, () => createQaThread({
+        ...(localSourceId === undefined ? {} : { localSourceId }),
         contentKey,
         platform,
         videoId,
@@ -695,7 +742,7 @@ export function createAskController(dependencies: AskControllerDependencies): As
         providerProfileId: resolvedProvider.profile.id,
         providerBaseUrl: resolvedProvider.profile.baseUrl,
         providerModel: resolvedProvider.profile.model,
-      })
+      }, isCurrent))
       created = true
     }
 
@@ -703,7 +750,9 @@ export function createAskController(dependencies: AskControllerDependencies): As
     // asynchronous, so do not report a ready result after the request stales.
     if (!isCurrent()) return { kind: "stale" }
 
-    if (!thread) return { kind: "stale" }
+    if (!matchesQaThreadIdentity(thread, identity) || thread.localSourceId !== localSourceId || !validAskSource(thread)) {
+      return { kind: "stale" }
+    }
     const providerRequest = getFrozenQaProviderRequest(thread, resolvedProvider)
     const targetBaseUrl = normalizeProviderCredentialDestination(providerRequest.baseUrl)
     const allowCredentialDestinationMismatch = resolvedProvider.credentialBaseUrl !== targetBaseUrl
@@ -721,6 +770,7 @@ export function createAskController(dependencies: AskControllerDependencies): As
       created,
       providerRequest: {
         ...providerRequest,
+        ...(request.displayedProvider && { displayedProvider: request.displayedProvider }),
         providerProfileId: resolvedProvider.profile.id,
         credentialRevision: resolvedProvider.credentialRevision,
         credentialBaseUrl: resolvedProvider.credentialBaseUrl,
@@ -735,27 +785,27 @@ export function createAskController(dependencies: AskControllerDependencies): As
   }
 
   /**
-   * Read the thread history that predates the current question, bound it with
-   * the authoritative policy, then persist the user message. The order is the
-   * contract: bounding must never see the current question, otherwise the
-   * provider payload and QA cache identity drift. No workspace currentness
-   * check happens here; the root owns the guard before this call.
+   * Capture pairs before appending the current question. Apply the history
+   * budget only after checking citations against the task's transcript.
    */
   async function prepareExecutionTurn(
     request: AskExecutionTurnRequest,
   ): Promise<AskExecutionTurnResult> {
-    const { threadId, question } = request
-    const previousMessages = await listQaMessages(threadId)
-    const conversationHistory = boundQaConversationContext(previousMessages.map((message) => ({
-      role: message.role,
-      content: message.content,
-    })))
-    const userMessage = await appendQaMessage({
+    const { threadId, question, isCurrent, localSourceId } = request
+    const checkTurn = () => {
+      if (isCurrent && !isCurrent()) throw new DOMException("Ask turn superseded.", "AbortError")
+    }
+    const previousMessages = await readSourceMessages(threadId, localSourceId)
+    checkTurn()
+    const candidates = selectQaHistoryCandidates(previousMessages)
+    const userMessage = await withAiConsentForLocalWrite(request.consentRevision, () => appendQaMessage({
+      ...(localSourceId === undefined ? {} : { localSourceId }),
       threadId,
       role: "user",
       content: question,
-    })
-    return { conversationHistory, userMessage }
+    }, isCurrent))
+    checkTurn()
+    return { conversationHistory: { userMessageId: userMessage.id, candidates }, userMessage }
   }
 
   /**
@@ -770,6 +820,28 @@ export function createAskController(dependencies: AskControllerDependencies): As
   async function prepareExecutionTaskInput(
     request: AskExecutionTaskInputRequest,
   ): Promise<AskExecutionTaskInputResult> {
+    const { localSourceId } = request
+    if (request.thread.localSourceId !== localSourceId) throw new Error("Ask transcript source mismatch.")
+    if (!validAskSource({ ...request, contentKey: request.requestedContentKey })) {
+      throw new Error("Ask transcript identity mismatch.")
+    }
+    if (localSourceId !== undefined) {
+      request = {
+        ...request,
+        thread: { ...request.thread },
+        providerRequest: structuredClone(request.providerRequest),
+        transcriptCues: canonicalTranscriptCues(request.transcriptCues),
+        analysis: structuredClone(request.analysis),
+        conversationHistory: structuredClone(request.conversationHistory),
+      }
+      const { thread } = request
+      if (thread.contentKey !== request.requestedContentKey
+        || thread.analysisRunId !== request.requestedAnalysisRunId
+        || thread.platform !== request.platform || thread.videoId !== request.videoId || thread.partId !== request.partId
+        || thread.transcriptFingerprint !== await resolveAskTranscriptFingerprint({
+          currentFingerprint: thread.transcriptFingerprint, transcriptCues: request.transcriptCues,
+        })) throw new Error("Ask transcript identity mismatch.")
+    }
     const {
       thread,
       requestedContentKey,
@@ -779,16 +851,26 @@ export function createAskController(dependencies: AskControllerDependencies): As
       platform,
       videoId,
       partId,
-      videoTitle,
       analysis,
       transcriptCues,
-      conversationHistory,
+      conversationHistory: { userMessageId, candidates },
     } = request
 
-    const conversationContextFingerprint =
-      await computeBoundedConversationContextFingerprint(conversationHistory)
+    const videoTitle = isDocumentKey(requestedContentKey) ? null : request.videoTitle
+    const boundedHistory = groundQaConversationContext(candidates, transcriptCues, HARD_REPAIR_THRESHOLD_SEC)
+    const contextPlan = planAskContext({
+      question, videoId, videoTitle, transcriptCues, analysis, conversationHistory: boundedHistory,
+    })
+    const contextFingerprint = await sha256Hex(canonicalJson({
+      strategy: ASK_CONTEXT_STRATEGY_VERSION, mode: contextPlan.mode, messages: contextPlan.messages,
+    }))
+    const conversationContextFingerprint = await computeBoundedConversationContextFingerprint(
+      contextPlan.prompt.boundedHistory,
+    )
 
     const qaCacheKey = await computeQaCacheKey({
+      promptVersion: askPromptVersion(requestedContentKey),
+      localSourceId,
       contentKey: requestedContentKey,
       transcriptFingerprint: thread.transcriptFingerprint,
       analysisRunId: thread.analysisRunId,
@@ -797,9 +879,12 @@ export function createAskController(dependencies: AskControllerDependencies): As
       model: thread.providerModel,
       question,
       conversationContextFingerprint,
+      contextFingerprint,
     })
 
-    const taskSnapshot: Omit<AskTaskSnapshot, "taskId" | "startedAt"> = {
+    const taskSnapshot: AskExecutionTaskInputResult["taskSnapshot"] = {
+      userMessageId,
+      ...(localSourceId === undefined ? {} : { localSourceId }),
       contentKey: requestedContentKey,
       analysisRunId: requestedAnalysisRunId,
       transcriptFingerprint: thread.transcriptFingerprint,
@@ -821,7 +906,7 @@ export function createAskController(dependencies: AskControllerDependencies): As
       providerRequest: { ...providerRequest },
       taskAnalysis: analysis,
       taskTranscriptCues: [...transcriptCues],
-      taskConversationHistory: [...conversationHistory],
+      taskConversationHistory: boundedHistory,
     }
   }
 
@@ -833,13 +918,7 @@ export function createAskController(dependencies: AskControllerDependencies): As
   async function prepareExecutionTranscriptIdentity(
     request: AskExecutionTranscriptIdentityRequest,
   ): Promise<AskExecutionTranscriptIdentityResult> {
-    const { analysisFingerprint, currentFingerprint, transcriptCues, contentMatches } = request
-    return resolveAskTranscriptRequestIdentity({
-      analysisFingerprint,
-      currentFingerprint,
-      transcriptCues,
-      contentMatches,
-    })
+    return resolveAskTranscriptRequestIdentity(request)
   }
 
   /**
@@ -857,11 +936,8 @@ export function createAskController(dependencies: AskControllerDependencies): As
    * Execute one Ask task: QA cache lookup, optional model call, cache write,
    * and assistant-message persistence.
    *
-   * The three task-active guards and their order are the contract: one before
-   * the cache read, one after it and before the model call, one after the
-   * answer is resolved and before `finalizing`. Nothing after `finalizing` may
-   * re-check the task, because the task controller no longer allows cancelling
-   * from that phase.
+   * Finalizing prevents user cancellation. A local source can still be
+   * superseded or deleted between the two writes.
    */
   async function runExecutionTask(
     request: AskExecutionTaskRequest,
@@ -873,6 +949,7 @@ export function createAskController(dependencies: AskControllerDependencies): As
       taskAnalysis,
       taskTranscriptCues,
       taskConversationHistory,
+      consentRevision,
       signal,
       isTaskCurrent,
       setPhase,
@@ -886,8 +963,22 @@ export function createAskController(dependencies: AskControllerDependencies): As
     }
 
     ensureTaskActive()
-    const cachedAnswer = await getQaAnswer(qaCacheKey)
+    if (!validAskSource(taskSnapshot)) throw new Error("Ask transcript identity mismatch.")
+    const row = await getQaAnswer(qaCacheKey)
     ensureTaskActive()
+    const { localSourceId } = taskSnapshot
+    const local = localSourceId !== undefined
+    const promptVersion = askPromptVersion(taskSnapshot.contentKey)
+    const cachedAnswer = row && row.localSourceId === localSourceId
+      && row.cacheKey === qaCacheKey && row.contentKey === taskSnapshot.contentKey
+      && row.transcriptFingerprint === taskSnapshot.transcriptFingerprint
+      && row.analysisRunId === taskSnapshot.analysisRunId
+      && row.providerProfileId === taskSnapshot.providerProfileId
+      && row.providerModel.trim() === taskSnapshot.providerModel.trim()
+      && normalizeCacheBaseUrl(row.providerBaseUrl) === normalizeCacheBaseUrl(taskSnapshot.providerBaseUrl)
+      && row.question.trim() === taskSnapshot.question.trim()
+      && row.schemaVersion === VIDEO_QA_SCHEMA_VERSION && row.promptVersion === promptVersion
+      ? row : null
 
     let answer: AskVideoAnswer
     if (cachedAnswer) {
@@ -895,20 +986,28 @@ export function createAskController(dependencies: AskControllerDependencies): As
     } else {
       const result = await runAskVideo({
         provider: { ...providerRequest },
+        consentRevision,
         ...(dependencies.runWithProviderCredential
           ? {
-              credentialRequestGuard: (start) => dependencies.runWithProviderCredential!({
-                providerId: providerRequest.providerProfileId,
-                sourceBaseUrl: providerRequest.credentialBaseUrl,
-                targetBaseUrl: providerRequest.baseUrl,
-                credentialRevision: providerRequest.credentialRevision,
-                ...(providerRequest.allowCredentialDestinationMismatch
-                  ? {
-                      allowCredentialDestinationMismatch: true,
-                      consent: providerRequest.credentialConsent!,
-                    }
-                  : {}),
-              } satisfies ProviderCredentialRequest, start),
+              credentialRequestGuard: async (start) => {
+                await request.verifyDispatch?.()
+                return dependencies.runWithProviderCredential!({
+                  providerId: providerRequest.providerProfileId,
+                  displayedProvider: providerRequest.displayedProvider,
+                  sourceBaseUrl: providerRequest.credentialBaseUrl,
+                  targetBaseUrl: providerRequest.baseUrl,
+                  credentialRevision: providerRequest.credentialRevision,
+                  ...(providerRequest.allowCredentialDestinationMismatch
+                    ? {
+                        allowCredentialDestinationMismatch: true,
+                        consent: providerRequest.credentialConsent!,
+                      }
+                    : {}),
+                } satisfies ProviderCredentialRequest, (apiKey) => {
+                  ensureTaskActive()
+                  return start(apiKey)
+                })
+              },
             }
           : {}),
         question: taskSnapshot.question,
@@ -920,17 +1019,22 @@ export function createAskController(dependencies: AskControllerDependencies): As
         analysis: taskAnalysis,
         conversationHistory: taskConversationHistory,
         signal,
-        onRepairStart: () => setPhase("repairing"),
+        onRepairStart: () => {
+          if (local) ensureTaskActive()
+          setPhase("repairing")
+        },
       })
       answer = result.answer
     }
 
     ensureTaskActive()
     setPhase("finalizing")
+    if (local) ensureTaskActive()
 
     if (!cachedAnswer) {
       const timestamp = now()
-      await saveQaAnswer({
+      await withAiConsentForLocalWrite(consentRevision, () => saveQaAnswer({
+        ...(local ? { localSourceId } : {}),
         cacheKey: qaCacheKey,
         contentKey: taskSnapshot.contentKey,
         transcriptFingerprint: taskSnapshot.transcriptFingerprint,
@@ -940,22 +1044,31 @@ export function createAskController(dependencies: AskControllerDependencies): As
         providerModel: taskSnapshot.providerModel,
         question: taskSnapshot.question,
         schemaVersion: VIDEO_QA_SCHEMA_VERSION,
-        promptVersion: VIDEO_QA_PROMPT_VERSION,
+        promptVersion,
         answer,
         createdAt: timestamp,
         updatedAt: timestamp,
-      })
+      }, () => isTaskCurrent() && !signal.aborted))
+      if (local) ensureTaskActive()
     }
 
-    const assistantMessage = await appendAssistantMessage({
+    const assistantMessage = await withAiConsentForLocalWrite(consentRevision, () => appendAssistantMessage({
+      replyToUserMessageId: taskSnapshot.userMessageId,
+      ...(local ? { localSourceId } : {}),
       threadId: taskSnapshot.threadId,
       role: "assistant",
       content: answer.answer,
       citations: answer.citations,
       suggestedJumps: answer.suggestedJumps,
       followUps: answer.followUps,
-    })
+      ...(planAskContext({
+        question: taskSnapshot.question, videoId: taskSnapshot.videoId,
+        videoTitle: taskSnapshot.videoTitle, transcriptCues: taskTranscriptCues,
+        analysis: taskAnalysis, conversationHistory: taskConversationHistory,
+      }).mode !== "full" ? { contextLimited: true } : {}),
+    }, () => isTaskCurrent() && !signal.aborted))
 
+    if (local) ensureTaskActive()
     return { answer, assistantMessage }
   }
 

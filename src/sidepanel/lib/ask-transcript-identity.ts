@@ -1,15 +1,23 @@
-import { computeTranscriptFingerprint } from "@/lib/persistence/cache-identity"
+import { computeTranscriptFingerprint, isLocalSourceId } from "@/lib/persistence/cache-identity"
 import type { TranscriptSegment } from "@/features/platform/types"
 
 export type AskTranscriptMatch = "match" | "mismatch" | "unknown"
 
-export function compareAskTranscriptIdentity({
-  analysisFingerprint,
-  currentFingerprint,
-}: {
+export type AskTranscriptIdentity = {
+  analysisLocalSourceId?: string
+  currentLocalSourceId?: string
   analysisFingerprint: string | null | undefined
   currentFingerprint: string | null | undefined
-}): AskTranscriptMatch {
+}
+
+export function compareAskTranscriptIdentity({
+  analysisLocalSourceId,
+  currentLocalSourceId,
+  analysisFingerprint,
+  currentFingerprint,
+}: AskTranscriptIdentity): AskTranscriptMatch {
+  if (analysisLocalSourceId !== currentLocalSourceId) return "mismatch"
+  if (currentLocalSourceId !== undefined && (!isLocalSourceId(currentLocalSourceId) || !analysisFingerprint)) return "mismatch"
   if (!analysisFingerprint) return currentFingerprint ? "match" : "unknown"
   if (!currentFingerprint) return "unknown"
   return analysisFingerprint === currentFingerprint ? "match" : "mismatch"
@@ -33,13 +41,13 @@ export async function resolveAskTranscriptFingerprint({
 }
 
 export async function resolveAskTranscriptRequestIdentity({
+  analysisLocalSourceId,
+  currentLocalSourceId,
   analysisFingerprint,
   currentFingerprint,
   transcriptCues,
   contentMatches,
-}: {
-  analysisFingerprint: string | null | undefined
-  currentFingerprint: string | null | undefined
+}: AskTranscriptIdentity & {
   transcriptCues: TranscriptSegment[]
   contentMatches: boolean
 }): Promise<
@@ -51,28 +59,34 @@ export async function resolveAskTranscriptRequestIdentity({
   }
   const transcriptFingerprint = await resolveAskTranscriptFingerprint({ currentFingerprint, transcriptCues })
   if (!transcriptFingerprint) return { ok: false, reason: "transcript-unavailable" }
-  if (compareAskTranscriptIdentity({ analysisFingerprint, currentFingerprint: transcriptFingerprint }) === "mismatch") {
+  if (compareAskTranscriptIdentity({
+    analysisLocalSourceId, currentLocalSourceId, analysisFingerprint, currentFingerprint: transcriptFingerprint,
+  }) !== "match") {
     return { ok: false, reason: "transcript-mismatch" }
   }
   return { ok: true, transcriptFingerprint }
 }
 
-export function filterQaThreadsByTranscript<T extends { transcriptFingerprint: string }>(
+export function filterQaThreadsByTranscript<T extends { transcriptFingerprint: string; localSourceId?: string }>(
   threads: T[],
   transcriptFingerprint: string | null,
+  localSourceId?: string,
 ): T[] {
   if (!transcriptFingerprint) return []
-  return threads.filter((thread) => thread.transcriptFingerprint === transcriptFingerprint)
+  return threads.filter((thread) => thread.transcriptFingerprint === transcriptFingerprint
+    && thread.localSourceId === localSourceId)
 }
 
 export function matchesAskRequestWorkspaceIdentity(
   requested: {
+    localSourceId?: string
     contentKey: string
     analysisRunId: string
     threadId: string | null
     transcriptFingerprint: string
   },
   current: {
+    localSourceId?: string
     contentKey: string | null
     analysisRunId: string
     threadId: string | null
@@ -80,6 +94,7 @@ export function matchesAskRequestWorkspaceIdentity(
   },
 ): boolean {
   return requested.contentKey === current.contentKey
+    && requested.localSourceId === current.localSourceId
     && requested.analysisRunId === current.analysisRunId
     && requested.threadId === current.threadId
     && requested.transcriptFingerprint === current.transcriptFingerprint

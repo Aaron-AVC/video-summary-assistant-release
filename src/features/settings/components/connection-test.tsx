@@ -1,8 +1,7 @@
 import { CheckCircle2, Loader2, PlugZap, ShieldAlert } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -24,17 +23,32 @@ import { normalizeProviderCredentialDestination } from "@/features/settings/lib/
 import { requestProviderHostPermission } from "@/features/settings/lib/provider-permissions"
 import {
   isExactCredentialDestinationConsent,
+  matchesDisplayedProvider,
   settingsStorage,
   type ProviderCredentialDestinationConsent,
   type ProviderConfigRecord,
 } from "@/features/settings/lib/settings-storage"
 import { useI18n } from "@/lib/i18n/i18n-provider"
+import { useAiConsent } from "@/features/ai-consent/components/ai-consent-provider"
 
 export type ProviderConnectionStatus = {
   providerId: string | null
+  displayedProvider?: ProviderConfigRecord
+  needsRefresh?: boolean
   state: "idle" | "pending" | "success" | "error"
   title: string
   message: string
+}
+
+export function currentConnectionStatus(
+  status: ProviderConnectionStatus | null,
+  provider: ProviderConfigRecord | null,
+) {
+  if (!status || status.state === "idle") return null
+  if (status.providerId !== (provider?.id ?? null)) return null
+  if (!provider) return status
+  return status.displayedProvider && (status.displayedProvider === provider
+    || matchesDisplayedProvider(status.displayedProvider, provider)) ? status : null
 }
 
 type ConnectionTestProps = {
@@ -45,10 +59,14 @@ type ConnectionTestProps = {
 
 export function ConnectionTest({
   provider,
-  status,
+  status: lastStatus,
   onStatusChange
 }: ConnectionTestProps) {
   const { t } = useI18n()
+  const { ensureConsent } = useAiConsent()
+  const status = currentConnectionStatus(lastStatus, provider)
+  const generation = useRef(0)
+  const previousProvider = useRef<ProviderConfigRecord | null>(null)
   const [isTesting, setIsTesting] = useState(false)
   const [pendingConsent, setPendingConsent] = useState<{
     sourceBaseUrl: string | null
@@ -57,15 +75,27 @@ export function ConnectionTest({
   } | null>(null)
   const [newApiKey, setNewApiKey] = useState("")
 
-  useEffect(() => {
+  useLayoutEffect(() => () => { generation.current += 1 }, [])
+
+  useLayoutEffect(() => {
+    const previous = previousProvider.current
+    previousProvider.current = provider
+    if (previous && provider && matchesDisplayedProvider(previous, provider)) return
+    generation.current += 1
+    setIsTesting(false)
     setPendingConsent(null)
     setNewApiKey("")
-  }, [provider?.id, provider?.baseUrl])
+    if (lastStatus && !status && lastStatus.state !== "idle") {
+      onStatusChange({ providerId: null, state: "idle", title: "", message: "" })
+    }
+  }, [provider])
 
   async function handleTestConnection(
     consent?: ProviderCredentialDestinationConsent,
     apiKeyOverride?: string,
   ) {
+    const aiConsent = await ensureConsent()
+    if (!aiConsent) return
     if (!provider) {
       onStatusChange({
         providerId: null,
@@ -76,16 +106,27 @@ export function ConnectionTest({
       return
     }
 
-    setIsTesting(true)
-    onStatusChange({
-      providerId: provider.id,
-      state: "pending",
-      title: t("provider.testing"),
-      message: t("provider.sendingPing", { url: provider.baseUrl })
+    const request = ++generation.current
+    const isCurrent = () => generation.current === request
+    const report = (result: Omit<ProviderConnectionStatus, "providerId" | "displayedProvider">) => {
+      if (isCurrent()) onStatusChange({ ...result, providerId: provider.id, displayedProvider: provider })
+    }
+    const changed = () => report({
+      state: "error", title: t("provider.configurationChanged"),
+      message: t("provider.reloadBeforeTest"), needsRefresh: true,
     })
+    setIsTesting(true)
 
     try {
+      const endpoint = buildProviderEndpoint(provider.baseUrl, "chat/completions")
+      if (!provider.hasApiKey) {
+        report({ state: "error", title: t("provider.connectionFailed"), message: t("provider.fieldError.apiKey") })
+        return
+      }
+      report({ state: "pending", title: t("provider.testing"), message: t("provider.sendingPing", { url: endpoint }) })
       const resolved = await settingsStorage.resolveProvider(provider.id)
+      if (!isCurrent()) return
+      if (!matchesDisplayedProvider(provider, resolved.profile)) return changed()
       const targetBaseUrl = normalizeProviderCredentialDestination(resolved.profile.baseUrl)
       const expectedConsent: ProviderCredentialDestinationConsent = {
         providerId: provider.id,
@@ -102,8 +143,7 @@ export function ConnectionTest({
           targetBaseUrl: resolved.profile.baseUrl,
           consent: expectedConsent,
         })
-        onStatusChange({
-          providerId: provider.id,
+        report({
           state: "idle",
           title: "",
           message: "",
@@ -111,56 +151,64 @@ export function ConnectionTest({
         return
       }
       const granted = await requestProviderHostPermission(resolved.profile.baseUrl)
-      if (!granted) throw new Error(t("provider.permissionDenied"))
+      if (!isCurrent()) return
+      if (!granted) {
+        report({ state: "error", title: t("provider.connectionFailed"), message: t("provider.permissionDenied") })
+        return
+      }
+      let started = false
       const credentialRequestGuard = (start: (apiKey: string) => Promise<Response>) => (
         settingsStorage.withProviderCredential({
           providerId: provider.id,
+          displayedProvider: provider,
           sourceBaseUrl: resolved.credentialBaseUrl,
           targetBaseUrl: resolved.profile.baseUrl,
           credentialRevision: resolved.credentialRevision,
           ...(resolved.credentialBaseUrl !== targetBaseUrl
-            ? { allowDraftDestination: true, consent: expectedConsent }
+            ? { allowCredentialDestinationMismatch: true, consent: expectedConsent }
             : {}),
-        }, start, apiKeyOverride)
+        }, (key) => {
+          if (!isCurrent()) throw new Error(t("provider.configurationChanged"))
+          started = true
+          return start(key)
+        }, apiKeyOverride)
       )
       const client = createOpenAICompatibleClient({
         baseUrl: resolved.profile.baseUrl,
         apiKey: apiKeyOverride?.trim() || resolved.apiKey,
         model: resolved.profile.model,
         generationTimeoutSec: resolved.profile.generationTimeoutSec ?? 600,
-      }, { credentialRequestGuard })
+      }, { credentialRequestGuard, consentRevision: aiConsent.revision })
       const result = await client.testConnection()
+      if (!isCurrent()) return
+      const current = await settingsStorage.getProviderProfile(provider.id)
+      if (!current || !matchesDisplayedProvider(provider, current)) return changed()
 
       if (result.ok) {
-        onStatusChange({
-          providerId: provider.id,
+        report({
           state: "success",
           title: t("provider.responded"),
           message: t("provider.testSuccess", { model: result.model, url: result.baseUrl, latency: result.latencyMs })
         })
       } else {
-        onStatusChange({
-          providerId: provider.id,
+        report({
           state: "error",
           title: t("provider.connectionFailed"),
           message: t("provider.testFailure", {
-            error: "error" in result ? result.error : t("provider.unknownModelsError"),
-            url: buildProviderEndpoint(result.baseUrl, "chat/completions"),
+            error: started && "error" in result ? result.error : t("provider.checkSettings"),
+            url: endpoint,
           })
         })
       }
-    } catch (error) {
-      onStatusChange({
-        providerId: provider.id,
+    } catch {
+      report({
         state: "error",
         title: t("provider.connectionFailed"),
-        message: t("provider.testFailure", {
-          error: error instanceof Error ? error.message : t("provider.unknownModelsError"),
-          url: buildProviderEndpoint(provider.baseUrl, "chat/completions"),
-        })
+        message: t("provider.checkSettings"),
+        needsRefresh: true,
       })
     } finally {
-      setIsTesting(false)
+      if (isCurrent()) setIsTesting(false)
     }
   }
 
@@ -193,21 +241,18 @@ export function ConnectionTest({
         : "info"
 
   return (
-    <Card className="min-w-0 overflow-hidden border-border/70 bg-card/95 shadow-lg shadow-primary/5">
-      <CardHeader className="min-w-0 gap-3 p-4">
+    <Card className="min-w-0 overflow-hidden border-border bg-card shadow-none">
+      <CardHeader className="min-w-0 gap-2 p-4">
         <div className="flex min-w-0 items-center justify-between gap-3">
-          <div className="min-w-0 space-y-1.5">
-            <Badge variant="secondary" className="w-fit rounded-full px-3 py-1">
-              {t("provider.connection")}
-            </Badge>
-            <CardTitle className="[overflow-wrap:anywhere]">{t("provider.connection")}</CardTitle>
-            <CardDescription className="[overflow-wrap:anywhere]">
+          <div className="min-w-0 space-y-1">
+            <CardTitle className="text-base [overflow-wrap:anywhere]">{t("provider.connection")}</CardTitle>
+            <CardDescription className="text-xs leading-relaxed [overflow-wrap:anywhere]">
               {t("provider.testDescription")}
             </CardDescription>
           </div>
           <StatusBadge
             tone={statusTone}
-            className="hidden rounded-lg p-3 md:inline-flex"
+            className="hidden rounded-md p-2.5 md:inline-flex"
           >
             {status?.state === "success" ? (
               <CheckCircle2 data-icon="inline-start" />
@@ -219,7 +264,7 @@ export function ConnectionTest({
           </StatusBadge>
         </div>
       </CardHeader>
-      <CardContent className="min-w-0 space-y-4 p-4 pt-0">
+      <CardContent className="min-w-0 space-y-3 p-4 pt-0">
         {pendingConsent ? (
           <Alert className="border-destructive/30 bg-destructive/5" role="alertdialog">
             <AlertTitle>{t("provider.destinationConsentTitle")}</AlertTitle>
@@ -282,7 +327,7 @@ export function ConnectionTest({
               </p>
             </div>
             <Button
-              className="rounded-xl"
+              size="sm"
               disabled={isTesting || Boolean(pendingConsent)}
               onClick={() => void handleTestConnection()}
               type="button">

@@ -3,6 +3,7 @@ import type { VideoPlatform } from "@/features/platform/types"
 import { SETTINGS_KEYS } from "@/features/settings/lib/settings-storage"
 
 export type FinalCheckpointSourceIdentity = {
+  localSourceId?: string
   sourceTabId: number | null
   platform: VideoPlatform | null
   videoId: string | null

@@ -5,7 +5,21 @@ import {
   resolveAnalysisPresetStrategy,
   type AnalysisPresetStrategy,
 } from "@/features/analysis/lib/analysis-preset"
-import type { AnalysisTaskPhase, AnalysisTaskSnapshot } from "@/features/analysis/lib/analysis-task-controller"
+import {
+  AI_CONSENT_REVISION_CHANGED,
+  type AnalysisTaskPhase,
+} from "@/features/analysis/lib/analysis-task-controller"
+import {
+  AiConsentRequiredError,
+  createAiConsentGuard,
+  getAiConsent,
+} from "@/features/ai-consent/lib/ai-consent"
+import {
+  analysisPromptVersionForSource,
+  isDocumentAnalysisSource,
+  type SourceAnalysisTaskSnapshot,
+} from "./analysis-task-lifecycle"
+import { isDocumentKey, type DocumentInfo } from "@/features/transcript/lib/document"
 import {
   FINAL_CHECKPOINT_PLANNING_VERSION,
   isFinalFailureEligibleForCheckpoint,
@@ -17,20 +31,29 @@ import {
   AnalysisAbortedError,
   type AnalysisProgressEvent,
 } from "@/features/analysis/lib/structured-analysis"
+import { waitForCache } from "@/features/analysis/lib/wait-for-cache"
 import type { RunFinalOnlyAnalysisOptions } from "@/features/analysis/lib/run-final-only-analysis"
 import type { AnalysisExecutionPublication } from "@/sidepanel/analysis/analysis-controller"
 import type { VideoInfo, VideoTranscript } from "@/features/platform/types"
-import { computeAnalysisCacheKey, isExactCurrentAnalysis } from "@/lib/persistence/cache-identity"
+import {
+  canonicalTranscriptCues,
+  computeAnalysisCacheKey,
+  isLocalSourceId,
+  matchesAnalysisCache,
+  type AnalysisRunLookup,
+} from "@/lib/persistence/cache-identity"
+import { getTranscriptBounds } from "./transcript-time"
 import type { AnalysisCacheEntity } from "@/lib/schemas/persistence"
 import type { ProviderCredentialRequestRunner } from "@/features/settings/lib/settings-storage"
 
 export type FinalResumeLiveSource = {
-  taskSnapshot: AnalysisTaskSnapshot
-  sourceVideo: VideoInfo
+  taskSnapshot: SourceAnalysisTaskSnapshot
+  sourceVideo: VideoInfo | DocumentInfo
   workspaceEpoch: number
 }
 
 export type FinalResumeTranscript = {
+  localSourceId?: string
   transcript: VideoTranscript
   fingerprint: string
   /**
@@ -55,14 +78,19 @@ export type FinalResumePersistence = {
   analysisRunId: string
 }
 
+export type FinalResumeChoice = "continue-new" | "use-existing"
+
 export type FinalResumeRequest = {
+  choice?: FinalResumeChoice
   /** Snapshot of the *new* resume task; its taskId is not the checkpoint source. */
-  taskSnapshot: AnalysisTaskSnapshot
+  taskSnapshot: SourceAnalysisTaskSnapshot
   workspaceEpoch: number
   signal: AbortSignal
   setPhase: (phase: AnalysisTaskPhase) => void
   onProgress?: (event: AnalysisProgressEvent) => void
   ensureTaskCurrent: () => void
+  /** Checks ownership even when consent cancellation has already stopped execution. */
+  ensureCheckpointOwnerCurrent?: () => void
   checkpoint: FinalResumeCheckpointController
   /** Read synchronously so the caller can decide before starting a task. */
   checkpointMetadata: () => FinalCheckpointMetadata
@@ -79,6 +107,8 @@ export type FinalResumeResult =
   | {
       kind:
         | "unavailable"
+        | "choice-required"
+        | "cache-miss"
         | "lease-unavailable"
         | "expired"
         | "identity-mismatch"
@@ -89,13 +119,16 @@ export type FinalResumeResult =
     }
 
 export type FinalResumeCoordinatorDependencies = {
+  /** Consent revision captured before the resume action performs async preparation. */
+  consentRevision?: string
   /** Re-reads the live tab, video identity and the running task snapshot. */
   readLiveSource: () => Promise<FinalResumeLiveSource>
   /** Re-acquires and re-fingerprints the live transcript for this source. */
   loadTranscript: (source: FinalResumeLiveSource) => Promise<FinalResumeTranscript>
-  resolveProvider: (providerId: string) => Promise<FinalResumeProvider>
+  resolveProvider: (providerId: string, displayed?: SourceAnalysisTaskSnapshot["displayedProvider"]) => Promise<FinalResumeProvider>
   runWithProviderCredential?: ProviderCredentialRequestRunner
   getAnalysisCache: (cacheKey: string) => Promise<AnalysisCacheEntity | null>
+  getAnalysisRunById?: AnalysisRunLookup
   /** Final-only model execution; it must never re-run Map or Reduction. */
   runFinalOnlyAnalysis: (options: RunFinalOnlyAnalysisOptions) => Promise<{
     analysis: VideoAnalysis
@@ -108,8 +141,9 @@ export type FinalResumeCoordinatorDependencies = {
    * Cache writes, so a resumed result and a one-shot success cannot diverge.
    */
   persistCompletedAnalysis: (input: {
-    taskSnapshot: AnalysisTaskSnapshot
-    sourceVideo: VideoInfo
+    ensureTaskCurrent: () => void
+    taskSnapshot: SourceAnalysisTaskSnapshot
+    sourceVideo: VideoInfo | DocumentInfo
     transcript: VideoTranscript
     transcriptFingerprint: string
     /** Real transcript acquisition time, never the save completion time. */
@@ -171,14 +205,35 @@ export function createFinalResumeCoordinator(
   const randomUUID = dependencies.randomUUID ?? (() => crypto.randomUUID())
 
   const resume = async (request: FinalResumeRequest): Promise<FinalResumeResult> => {
+    // Capture consent before any asynchronous checkpoint/source work. A resume
+    // that began under revision R must never adopt a later reacceptance merely
+    // because its Final request is reached after storage and cache preflight.
+    const consentRevisionAtStart = dependencies.consentRevision !== undefined
+      ? dependencies.consentRevision
+      : await getAiConsent().then(consent => consent?.revision ?? null, () => null)
+    const task = request.taskSnapshot
+    const document = isDocumentKey(task.contentKey)
+    if (document && (!isDocumentAnalysisSource(task) || task.canonicalUrl !== null)) {
+      return { kind: "identity-mismatch" }
+    }
+    const { localSourceId } = task
+    if (localSourceId !== undefined && !isLocalSourceId(localSourceId)) return { kind: "identity-mismatch" }
+    request = { ...request, taskSnapshot: {
+      ...task, analysisPromptVersion: analysisPromptVersionForSource(task.contentKey, task.analysisPromptVersion),
+    } }
+    const source = localSourceId ? { localSourceId } : {}
     const { signal, setPhase } = request
     const metadata = request.checkpointMetadata()
     if (metadata.state !== "available") {
       return { kind: metadata.state === "leased" ? "lease-unavailable" : "unavailable" }
     }
+    if (metadata.regeneration && request.choice !== "continue-new" && request.choice !== "use-existing") {
+      return { kind: "choice-required" }
+    }
     if (signal.aborted) return { kind: "cancelled" }
 
     const guard = createExecutionGuard(request.ensureTaskCurrent)
+    const owner = createExecutionGuard(request.ensureCheckpointOwnerCurrent ?? request.ensureTaskCurrent)
     if (!guard.isCurrent()) return { kind: "execution-superseded" }
 
     // 1. Current preset, prompt, schema and planning versions.
@@ -188,6 +243,7 @@ export function createFinalResumeCoordinator(
 
     const buildContext = (capture: Omit<FinalResumeCapture, "context">): FinalCheckpointContext => ({
       source: {
+        ...source,
         taskId: request.taskSnapshot.taskId,
         workspaceEpoch: request.workspaceEpoch,
         sourceTabId: capture.live.taskSnapshot.sourceTabId,
@@ -196,7 +252,8 @@ export function createFinalResumeCoordinator(
         partId: capture.live.sourceVideo.partId ?? null,
         contentKey: capture.live.sourceVideo.contentKey,
         title: capture.live.sourceVideo.title,
-        durationSec: capture.live.sourceVideo.durationSec ?? null,
+        durationSec: localSourceId ? getTranscriptBounds(capture.transcript.transcript.segments).endSec
+          : capture.live.sourceVideo.durationSec ?? null,
       },
       transcript: {
         fingerprint: capture.transcript.fingerprint,
@@ -209,7 +266,7 @@ export function createFinalResumeCoordinator(
         timeoutMs: request.taskSnapshot.generationTimeoutSec * 1000,
         credentialRevision: capture.provider.credentialRevision,
       },
-      preset,
+      preset: { ...preset, promptVersion: request.taskSnapshot.analysisPromptVersion },
       schemaVersion: VIDEO_ANALYSIS_SCHEMA_VERSION,
       planningVersion: FINAL_CHECKPOINT_PLANNING_VERSION,
       budgetPolicy: { ...DEFAULT_ANALYSIS_BUDGET_POLICY },
@@ -223,9 +280,26 @@ export function createFinalResumeCoordinator(
     const recapture = async (): Promise<FinalResumeCapture> => {
       const live = await dependencies.readLiveSource()
       requireCurrent(guard, signal)
-      const transcript = await dependencies.loadTranscript(live)
+      const frozen = request.taskSnapshot
+      if (live.taskSnapshot.localSourceId !== localSourceId || live.workspaceEpoch !== request.workspaceEpoch
+        || (document && (!isDocumentAnalysisSource(live.taskSnapshot) || live.taskSnapshot.contentKey !== frozen.contentKey
+          || live.taskSnapshot.canonicalUrl !== null || live.sourceVideo.canonicalUrl !== null))
+        || live.taskSnapshot.sourceTabId !== frozen.sourceTabId || live.sourceVideo.contentKey !== frozen.contentKey
+        || live.sourceVideo.platform !== frozen.platform || live.sourceVideo.videoId !== frozen.videoId
+        || (live.sourceVideo.partId ?? null) !== frozen.partId) {
+        throw new ResumeIdentityMismatchError()
+      }
+      const loaded = await dependencies.loadTranscript(live)
       requireCurrent(guard, signal)
-      const provider = await dependencies.resolveProvider(request.taskSnapshot.providerProfileId)
+      if (loaded.localSourceId !== localSourceId) throw new ResumeIdentityMismatchError()
+      const transcript: FinalResumeTranscript = localSourceId ? {
+        ...loaded,
+        transcript: {
+          source: "manual",
+          segments: canonicalTranscriptCues(loaded.transcript.segments),
+        },
+      } : loaded
+      const provider = await dependencies.resolveProvider(request.taskSnapshot.providerProfileId, request.taskSnapshot.displayedProvider)
       requireCurrent(guard, signal)
       const capture = { live, transcript, provider }
       return { ...capture, context: buildContext(capture) }
@@ -251,18 +325,36 @@ export function createFinalResumeCoordinator(
     //    cached publication can never be borrowed from another checkpoint.
     const acquisition = await request.checkpoint.acquireForResume({
       context: admission.context,
-      isCurrentExecution: guard.isCurrent,
+      // A consent cancellation stops execution but does not make an otherwise
+      // valid owner stale during asynchronous checkpoint integrity checks.
+      isCurrentExecution: () => signal.reason === AI_CONSENT_REVISION_CHANGED
+        ? owner.isCurrent() : guard.isCurrent(),
     })
     if (acquisition.kind !== "acquired") return { kind: acquisition.kind }
     const { lease } = acquisition
+    if (lease.generation !== metadata.generation) {
+      lease.release()
+      return { kind: "invalidated" }
+    }
 
     const frozenProvider = admission.provider
     let terminal = false
+    let responseReceived = false
 
     const destroyAnd = (result: FinalResumeResult): FinalResumeResult => {
       terminal = true
       lease.destroy()
       return result
+    }
+
+    const settleConsentCancellation = (confirmedConsentFailure = false): FinalResumeResult | null => {
+      const explicitConsentRevocation = signal.reason === AI_CONSENT_REVISION_CHANGED
+      const confirmedConsentFailureBeforeDispatch = confirmedConsentFailure && !signal.aborted
+      if ((!explicitConsentRevocation && !confirmedConsentFailureBeforeDispatch) || responseReceived) return null
+      if (!owner.isCurrent()) return destroyAnd({ kind: "execution-superseded" })
+      terminal = true
+      lease.release()
+      return { kind: "cancelled" }
     }
 
     /**
@@ -272,6 +364,9 @@ export function createFinalResumeCoordinator(
      * a clickable "available" state through the `finally` release.
      */
     const settleCaptureFailure = (error: unknown): FinalResumeResult => {
+      if (error instanceof ResumeIdentityMismatchError) return destroyAnd({ kind: "identity-mismatch" })
+      const consentCancellation = settleConsentCancellation(error instanceof AiConsentRequiredError)
+      if (consentCancellation) return consentCancellation
       if (signal.aborted || error instanceof AnalysisAbortedError) {
         return destroyAnd({ kind: "cancelled" })
       }
@@ -294,6 +389,7 @@ export function createFinalResumeCoordinator(
     const cacheHit = (cached: AnalysisCacheEntity): FinalResumeResult => ({
       kind: "cached",
       publication: {
+        ...source,
         platform: admission.live.sourceVideo.platform,
         videoId: admission.live.sourceVideo.videoId,
         partId: admission.live.sourceVideo.partId ?? null,
@@ -313,10 +409,10 @@ export function createFinalResumeCoordinator(
     })
 
     try {
-      // 5. Exact Analysis Cache, only now that the checkpoint proved itself.
-      let cached: AnalysisCacheEntity | null
-      try {
+      // 5. A request to finish regeneration must never silently select an older run.
+      const readExactCache = async () => {
         const cacheKey = await computeAnalysisCacheKey({
+          ...source,
           contentKey: admission.live.sourceVideo.contentKey,
           transcriptFingerprint: admission.transcript.fingerprint,
           providerProfileId: request.taskSnapshot.providerProfileId,
@@ -325,10 +421,30 @@ export function createFinalResumeCoordinator(
           promptVersion: request.taskSnapshot.analysisPromptVersion,
         })
         requireCurrent(guard, signal)
-        cached = await dependencies.getAnalysisCache(cacheKey)
+        const row = await dependencies.getAnalysisCache(cacheKey)
         requireCurrent(guard, signal)
+        const matches = row?.analysis && await matchesAnalysisCache(row, {
+          ...source,
+          contentKey: admission.live.sourceVideo.contentKey,
+          transcriptFingerprint: admission.transcript.fingerprint,
+          providerProfileId: request.taskSnapshot.providerProfileId,
+          baseUrl: request.taskSnapshot.providerBaseUrl,
+          model: request.taskSnapshot.providerModel,
+          analysisSchemaVersion: VIDEO_ANALYSIS_SCHEMA_VERSION,
+          analysisPromptVersion: request.taskSnapshot.analysisPromptVersion,
+        }, cacheKey, dependencies.getAnalysisRunById)
+        requireCurrent(guard, signal)
+        return matches ? row : null
+      }
+      let cached: AnalysisCacheEntity | null = null
+      try {
+        if (request.choice !== "continue-new") cached = await waitForCache(signal, readExactCache)
       } catch (error) {
-        return settleCaptureFailure(error)
+        if (request.choice !== "use-existing" || error instanceof AnalysisAbortedError
+          || error instanceof ExecutionSupersededError || error instanceof ResumeIdentityMismatchError) {
+          return settleCaptureFailure(error)
+        }
+        // An unreadable cache is a miss for the zero-request choice. Recheck the lease below.
       }
 
       // The lease can expire while the asynchronous cache lookup is in flight.
@@ -338,23 +454,10 @@ export function createFinalResumeCoordinator(
         return destroyAnd({ kind: "expired" })
       }
 
-      if (cached?.analysis && isExactCurrentAnalysis({
-        contentKey: cached.contentKey,
-        transcriptFingerprint: cached.transcriptFingerprint,
-        providerProfileId: cached.providerProfileId,
-        baseUrl: cached.providerBaseUrl,
-        model: cached.providerModel,
-        analysisSchemaVersion: cached.analysisSchemaVersion,
-        analysisPromptVersion: cached.analysisPromptVersion,
-      }, {
-        contentKey: admission.live.sourceVideo.contentKey,
-        transcriptFingerprint: admission.transcript.fingerprint,
-        providerProfileId: request.taskSnapshot.providerProfileId,
-        baseUrl: request.taskSnapshot.providerBaseUrl,
-        model: request.taskSnapshot.providerModel,
-        analysisSchemaVersion: VIDEO_ANALYSIS_SCHEMA_VERSION,
-        analysisPromptVersion: request.taskSnapshot.analysisPromptVersion,
-      })) {
+      if (signal.aborted) return settleConsentCancellation() ?? destroyAnd({ kind: "cancelled" })
+      if (!guard.isCurrent()) return destroyAnd({ kind: "execution-superseded" })
+      if (!cached && request.choice === "use-existing") return { kind: "cache-miss" }
+      if (cached && !localSourceId) {
         // A satisfied cache hit ends the resume opportunity. Destroying the
         // lease (not releasing it) is what removes the checkpoint, so it can
         // never stay clickable after a request was fulfilled without a model.
@@ -376,11 +479,25 @@ export function createFinalResumeCoordinator(
         return destroyAnd({ kind: "identity-mismatch" })
       }
 
+      if (signal.aborted) return settleConsentCancellation() ?? destroyAnd({ kind: "cancelled" })
+      // A local selection may have changed while the linked run was read.
+      if (cached) {
+        if (!guard.isCurrent()) return destroyAnd({ kind: "execution-superseded" })
+        return destroyAnd(cacheHit(cached))
+      }
+
+      if (consentRevisionAtStart === null) return settleConsentCancellation(true) ?? destroyAnd({ kind: "cancelled" })
       setPhase("analyzing")
-      let responseReceived = false
       let execution: { analysis: VideoAnalysis }
       try {
-        execution = await dependencies.runFinalOnlyAnalysis({
+        requireCurrent(guard, signal)
+        const consentGuard = createAiConsentGuard(consentRevisionAtStart)
+        // The Final-only entrypoint binds its Provider client to this same
+        // consent revision and owns the actual dispatch lock. Keep this outer
+        // guard for cancellation across the whole resume, but do not hold the
+        // dispatch lock while awaiting the multi-request Final/Repair flow;
+        // doing so would queue the inner client on the lock held by its caller.
+        execution = await consentGuard.run(({ signal: consentSignal }) => dependencies.runFinalOnlyAnalysis({
           provider: {
             baseUrl: request.taskSnapshot.providerBaseUrl,
             apiKey: preFinal.provider.apiKey,
@@ -393,19 +510,24 @@ export function createFinalResumeCoordinator(
                   providerId: request.taskSnapshot.providerProfileId,
                   sourceBaseUrl: preFinal.provider.credentialBaseUrl,
                   targetBaseUrl: request.taskSnapshot.providerBaseUrl,
+                  displayedProvider: request.taskSnapshot.displayedProvider,
                   credentialRevision: preFinal.provider.credentialRevision,
-                }, start),
+                }, (apiKey) => {
+                  requireCurrent(guard, signal)
+                  return start(apiKey)
+                }),
               }
             : {}),
           transcript: {
             videoId: preFinal.live.sourceVideo.videoId,
-            title: preFinal.live.sourceVideo.title,
+            title: document ? null : preFinal.live.sourceVideo.title,
             cues: preFinal.transcript.transcript.segments,
-            durationSec: preFinal.live.sourceVideo.durationSec ?? null,
+            durationSec: preFinal.context.source.durationSec,
           },
           preset,
+          consentRevision: consentRevisionAtStart,
           budgetPolicy: { ...DEFAULT_ANALYSIS_BUDGET_POLICY },
-          signal,
+          signal: consentSignal,
           ...(request.onProgress ? { onProgress: request.onProgress } : {}),
           execution: {
             strategy: "map-reduce",
@@ -417,9 +539,12 @@ export function createFinalResumeCoordinator(
           onFinalResponseReceived: () => {
             responseReceived = true
           },
-        })
+        }), signal)
       } catch (error) {
         // B. User cancellation: no persistence, no stale UI write.
+        if (error instanceof ExecutionSupersededError) return settleCaptureFailure(error)
+        const consentCancellation = settleConsentCancellation(error instanceof AiConsentRequiredError)
+        if (consentCancellation) return consentCancellation
         if (signal.aborted || error instanceof AnalysisAbortedError) {
           return destroyAnd({ kind: "cancelled" })
         }
@@ -467,7 +592,9 @@ export function createFinalResumeCoordinator(
       const transcriptSnapshotId = randomUUID()
       let persisted: FinalResumePersistence
       try {
+        requireCurrent(guard, signal)
         persisted = await dependencies.persistCompletedAnalysis({
+          ensureTaskCurrent: () => requireCurrent(guard, signal),
           taskSnapshot: request.taskSnapshot,
           sourceVideo: prePersist.live.sourceVideo,
           transcript: prePersist.transcript.transcript,
@@ -481,7 +608,11 @@ export function createFinalResumeCoordinator(
           analysisRunId,
           transcriptSnapshotId,
         })
+        requireCurrent(guard, signal)
       } catch (error) {
+        if (signal.aborted || error instanceof ExecutionSupersededError || error instanceof AnalysisAbortedError) {
+          return settleCaptureFailure(error)
+        }
         // E. A save failure is never reported as a provider fault and never
         // re-calls the model.
         return destroyAnd({ kind: "persistence-failed", error })
@@ -492,6 +623,7 @@ export function createFinalResumeCoordinator(
       return {
         kind: "completed",
         publication: {
+          ...source,
           platform: prePersist.live.sourceVideo.platform,
           videoId: prePersist.live.sourceVideo.videoId,
           partId: prePersist.live.sourceVideo.partId ?? null,
@@ -547,7 +679,10 @@ export class ExecutionSupersededError extends Error {
   }
 }
 
+class ResumeIdentityMismatchError extends Error {}
+
 function abortOrSupersede(error: unknown, signal: AbortSignal): FinalResumeResult {
+  if (error instanceof ResumeIdentityMismatchError) return { kind: "identity-mismatch" }
   if (signal.aborted || error instanceof AnalysisAbortedError) return { kind: "cancelled" }
   if (error instanceof ExecutionSupersededError) return { kind: "execution-superseded" }
   throw error

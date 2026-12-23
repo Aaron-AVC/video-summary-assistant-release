@@ -1,5 +1,15 @@
 export type VideoPlatform = "youtube" | "bilibili"
 
+export type VideoMetadataErrorCode =
+  | "metadata_fetch_failed"
+  | "metadata_api_rejected"
+  | "bilibili_session_restricted"
+  | "bilibili_login_required"
+  | "bilibili_access_denied"
+  | "bilibili_rate_limited"
+  | "bilibili_retry_cooldown_active"
+  | "current_part_cid_missing"
+
 export type VideoIdentity = {
   platform: VideoPlatform
   videoId: string
@@ -24,6 +34,8 @@ export type TranscriptSegment = {
 export type TranscriptSource = "manual" | "auto" | "unknown"
 
 export type VideoTranscript = {
+  /** Opaque track/resource binding; reuse still requires fresh Bilibili discovery. */
+  bilibiliResourceKey?: string
   segments: TranscriptSegment[]
   language?: string | null
   source: TranscriptSource
@@ -54,4 +66,6 @@ export type ActiveVideoContext = {
   author: string | null
   timestampSeconds: number
   isReady: boolean
+  /** Existing Bilibili metadata error codes; null/absent means no recorded failure. */
+  metadataErrorCode?: VideoMetadataErrorCode | null
 }

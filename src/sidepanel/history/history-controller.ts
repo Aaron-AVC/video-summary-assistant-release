@@ -1,6 +1,7 @@
 import type { VideoAnalysis } from "@/features/analysis/lib/analysis-schema"
 import { persistedLegacyAnalysisToVideoAnalysis } from "@/features/analysis/lib/analysis-compat"
 import { projectPersistedVideoIdentity } from "@/features/platform/persistence-compat"
+import { documentInfo, isDocumentKey, type DocumentInfo } from "@/features/transcript/lib/document"
 import type {
   TranscriptSegment,
   VideoIdentity,
@@ -81,17 +82,19 @@ export type HistoryControllerDependencies = {
 }
 
 export type HistoryTranscriptSnapshot = {
+  localSourceId?: string
   exists: boolean
   cues: TranscriptSegment[]
-  identity: VideoIdentity | null
+  identity: VideoIdentity | DocumentInfo | null
   title: string
   fingerprint: string | null
   rawVtt: string | null
 }
 
 export type HistoryAnalysisSnapshot = {
-  platform: VideoPlatform
-  videoId: string
+  localSourceId?: string
+  platform: VideoPlatform | null
+  videoId: string | null
   partId: string | null
   contentKey: string
   title: string
@@ -108,7 +111,7 @@ export type HistoryAnalysisSnapshot = {
 }
 
 export type HistoryRestoreSnapshot = {
-  sourceIdentity: VideoIdentity
+  sourceIdentity: VideoIdentity | DocumentInfo
   transcript: HistoryTranscriptSnapshot
   analysis: HistoryAnalysisSnapshot | null
 }
@@ -134,6 +137,9 @@ export type HistoryController = {
   }) => Promise<HistoryRestoreResult>
   loadSavedRunRestore: (input: {
     analysisRunId: string
+    contentKey?: string
+    localSourceId?: string
+    documentLabel?: string
     isCurrent: () => boolean
   }) => Promise<HistoryRestoreResult>
   deleteAnalysisRun: (input: {
@@ -166,7 +172,7 @@ function toTranscriptSnapshot({
   fingerprint,
 }: {
   record: HistoricalTranscriptRecord | null
-  identity: VideoIdentity | null
+  identity: HistoryTranscriptSnapshot["identity"]
   title: string
   fingerprint: string | null
 }): HistoryTranscriptSnapshot {
@@ -191,8 +197,8 @@ function toAnalysisSnapshot({
   executionMetadataMode = "persisted",
 }: {
   analysis: HistoricalAnalysisRecord
-  platform: VideoPlatform
-  videoId: string
+  platform: VideoPlatform | null
+  videoId: string | null
   partId: string | null
   contentKey: string
   title: string
@@ -205,6 +211,7 @@ function toAnalysisSnapshot({
     partId,
     contentKey,
     title,
+    ...(analysis.localSourceId ? {localSourceId:analysis.localSourceId} : {}),
     analysis: persistedLegacyAnalysisToVideoAnalysis(analysis, analysis.segments),
     analysisRunId,
     transcriptFingerprint: analysis.transcriptFingerprint ?? null,
@@ -216,6 +223,17 @@ function toAnalysisSnapshot({
     lastAnalyzedAt: analysis.completedAt,
     errorMessage: analysis.errorMessage,
   }
+}
+
+function matchingTranscript({ analysisRun: run, transcript }: SavedAnalysisRunAggregate) {
+  if (!transcript) return null
+  const source = "localSourceId" in transcript ? transcript.localSourceId : undefined
+  if (source !== run.localSourceId) return null
+  if (run.localSourceId && (transcript.contentKey !== run.contentKey ||
+      !run.transcriptFingerprint || transcript.fingerprint !== run.transcriptFingerprint)) return null
+  if (isDocumentKey(run.contentKey) && (!("id" in transcript) || transcript.id !== run.transcriptSnapshotId ||
+      transcript.videoId !== null || transcript.platform !== null || transcript.partId !== null)) return null
+  return transcript
 }
 
 function ready(snapshot: HistoryRestoreSnapshot): HistoryRestoreResult {
@@ -326,26 +344,40 @@ export function createHistoryController(
       })
     },
 
-    async loadSavedRunRestore({ analysisRunId, isCurrent }) {
+    async loadSavedRunRestore({ analysisRunId, isCurrent, documentLabel, contentKey: expectedKey, localSourceId: expectedSource }) {
       const aggregate = await dependencies.getSavedAnalysisRunById(analysisRunId)
+      if (!isCurrent()) return stale()
       if (!aggregate) throw new Error("Saved analysis run was not found in local history.")
 
-      const { analysisRun, segments, transcript, videoRecord } = aggregate
-      const contentKey = videoRecord?.contentKey ?? analysisRun.contentKey
+      const { analysisRun, segments, videoRecord } = aggregate
+      const { localSourceId } = analysisRun
+      if (analysisRun.id !== analysisRunId ||
+          (expectedKey !== undefined && analysisRun.contentKey !== expectedKey) ||
+          (expectedSource !== undefined && localSourceId !== expectedSource) ||
+          (documentLabel !== undefined && !isDocumentKey(analysisRun.contentKey))) {
+        throw new Error("Saved analysis run does not match the requested source.")
+      }
+      let transcript = matchingTranscript(aggregate)
+      const document = isDocumentKey(analysisRun.contentKey)
+        ? documentInfo(analysisRun.contentKey, documentLabel ?? analysisRun.contentKey)
+        : null
+      const contentKey = document ? analysisRun.contentKey : videoRecord?.contentKey ?? analysisRun.contentKey
       if (!contentKey) throw new Error("Saved analysis run has no persisted content identity.")
-      const platform = videoRecord?.platform ?? analysisRun.platform ?? "youtube"
-      const videoId = videoRecord?.videoId ?? analysisRun.videoId
-      const partId = videoRecord?.partId ?? analysisRun.partId ?? null
-      const title = videoRecord?.title ?? videoId
-      if (!isCurrent()) return stale()
-
-      const fingerprint = await resolveAskTranscriptFingerprint({
+      const platform = document ? null : videoRecord?.platform ?? analysisRun.platform ?? "youtube"
+      const videoId = document ? null : videoRecord?.videoId ?? analysisRun.videoId
+      const partId = document ? null : videoRecord?.partId ?? analysisRun.partId ?? null
+      const title = document?.title ?? videoRecord?.title ?? videoId
+      let fingerprint = await resolveAskTranscriptFingerprint({
         currentFingerprint: transcript?.fingerprint ?? analysisRun.transcriptFingerprint ?? null,
         transcriptCues: transcript?.cues ?? [],
       })
       if (!isCurrent()) return stale()
 
-      const transcriptIdentity = transcript ? {
+      if (localSourceId && fingerprint !== analysisRun.transcriptFingerprint) {
+        transcript = null
+        fingerprint = null
+      }
+      const transcriptIdentity = transcript ? document ?? {
         platform,
         videoId: transcript.videoId,
         contentKey: transcript.contentKey ?? contentKey,
@@ -359,18 +391,16 @@ export function createHistoryController(
         segments,
       }
       return ready({
-        sourceIdentity: {
+        sourceIdentity: document ?? {
           platform,
           videoId,
           contentKey,
           ...(partId ? { partId } : {}),
         },
-        transcript: toTranscriptSnapshot({
-          record: transcript,
-          identity: transcriptIdentity,
-          title,
-          fingerprint,
-        }),
+        transcript: {
+          ...toTranscriptSnapshot({record: transcript, identity: transcriptIdentity, title, fingerprint}),
+          ...(localSourceId ? {localSourceId, rawVtt:null} : {}),
+        },
         analysis: toAnalysisSnapshot({
           analysis: historicalAnalysis,
           platform,

@@ -6,6 +6,9 @@ import {
 } from "@/features/analysis/lib/analysis-schema"
 import { StructuredOutputError, type StructuredParseIssue } from "@/features/analysis/lib/parse-video-analysis"
 import type { TranscriptCue } from "@/features/transcript/lib/transcript-schema"
+import { getTranscriptBounds, overlapsCue } from "./transcript-time"
+
+export { getTranscriptBounds }
 
 export type VideoAnalysisNormalizationOptions = {
   transcriptCues: TranscriptCue[]
@@ -15,6 +18,13 @@ export type VideoAnalysisNormalizationOptions = {
 type Bounds = {
   startSec: number
   endSec: number
+}
+
+// IndexedDB can return tied chapters in random UUID order. Use the same
+// locale-independent order before generation is published and after reopen.
+export function compareChapters(left: Bounds & { title: string }, right: Bounds & { title: string }) {
+  return left.startSec - right.startSec || left.endSec - right.endSec ||
+    (left.title < right.title ? -1 : left.title > right.title ? 1 : 0)
 }
 
 /**
@@ -29,11 +39,11 @@ export function normalizeVideoAnalysis(
   const evidenceCues = getEvidenceCues(options.transcriptCues, bounds)
   const chapters = dedupeChapters(
     analysis.chapters
-      .map((chapter, index) => normalizeChapter(chapter, evidenceCues, bounds, `chapters.${index}`))
-      .sort((left, right) => left.startSec - right.startSec || left.endSec - right.endSec)
+      .map((chapter, index) => normalizeChapter(chapter, evidenceCues, `chapters.${index}`))
+      .sort(compareChapters)
   )
   const keyPoints = dedupeKeyPoints(
-    analysis.keyPoints.map((point, index) => normalizeKeyPoint(point, evidenceCues, bounds, `keyPoints.${index}`))
+    analysis.keyPoints.map((point, index) => normalizeKeyPoint(point, evidenceCues, `keyPoints.${index}`))
   )
 
   // The input schema guarantees non-empty arrays. Keep that invariant explicit
@@ -43,14 +53,6 @@ export function normalizeVideoAnalysis(
     keyPoints,
     chapters
   })
-}
-
-export function getTranscriptBounds(transcriptCues: TranscriptCue[]): Bounds {
-  if (transcriptCues.length === 0) return { startSec: 0, endSec: 0 }
-  return {
-    startSec: Math.min(...transcriptCues.map((cue) => cue.startSec)),
-    endSec: Math.max(...transcriptCues.map((cue) => cue.endSec))
-  }
 }
 
 function getBounds(transcriptCues: TranscriptCue[], durationSec?: number | null): Bounds {
@@ -70,56 +72,53 @@ function getEvidenceCues(transcriptCues: TranscriptCue[], bounds: Bounds): Trans
       startSec: Math.max(bounds.startSec, cue.startSec),
       endSec: Math.min(bounds.endSec, cue.endSec)
     }))
-    .filter((cue) => cue.endSec >= cue.startSec)
+    .filter((cue) => cue.endSec > cue.startSec)
 }
 
 function normalizeChapter(
   chapter: VideoAnalysisChapter,
   transcriptCues: TranscriptCue[],
-  bounds: Bounds,
   path: string
 ): VideoAnalysisChapter {
-  assertRangeOverlapsEvidence(chapter.startSec, chapter.endSec, transcriptCues, path)
-  const startSec = snapStart(clamp(chapter.startSec, bounds), transcriptCues, bounds)
-  const endSec = snapEnd(clamp(Math.max(startSec, chapter.endSec), bounds), transcriptCues, bounds)
   return {
     title: chapter.title.trim(),
     summary: chapter.summary.trim(),
     detail: chapter.detail.trim(),
-    startSec,
-    endSec: Math.max(startSec, endSec)
+    ...snapRangeToEvidence(chapter.startSec, chapter.endSec, transcriptCues, path)
   }
 }
 
 function normalizeKeyPoint(
   point: VideoAnalysisKeyPoint,
   transcriptCues: TranscriptCue[],
-  bounds: Bounds,
   path: string
 ): VideoAnalysisKeyPoint {
   if (point.startSec === undefined || point.endSec === undefined) {
     return { text: point.text.trim() }
   }
-  assertRangeOverlapsEvidence(point.startSec, point.endSec, transcriptCues, path)
-  const startSec = snapStart(clamp(point.startSec, bounds), transcriptCues, bounds)
-  const endSec = snapEnd(clamp(Math.max(startSec, point.endSec), bounds), transcriptCues, bounds)
   return {
     text: point.text.trim(),
-    startSec,
-    endSec: Math.max(startSec, endSec)
+    ...snapRangeToEvidence(point.startSec, point.endSec, transcriptCues, path)
   }
 }
 
-function assertRangeOverlapsEvidence(
+function snapRangeToEvidence(
   startSec: number,
   endSec: number,
   transcriptCues: TranscriptCue[],
   path: string
 ) {
-  const overlaps = transcriptCues.some(
-    (cue) => startSec < cue.endSec && endSec > cue.startSec
-  )
-  if (overlaps) return
+  const matches = transcriptCues.filter(cue => overlapsCue(cue, startSec, endSec))
+  if (matches.length) {
+    const snapped = getTranscriptBounds(matches)
+    // Prefer boundaries covering each endpoint. For a partial overlap,
+    // stop at the first or last matching cue inside the requested range.
+    for (const cue of matches) {
+      if (cue.startSec <= startSec) snapped.startSec = Math.max(snapped.startSec, cue.startSec)
+      if (cue.endSec >= endSec) snapped.endSec = Math.min(snapped.endSec, cue.endSec)
+    }
+    return snapped
+  }
 
   const issue: StructuredParseIssue = {
     path,
@@ -129,30 +128,6 @@ function assertRangeOverlapsEvidence(
     `Structured video analysis is not grounded in transcript evidence. ${path}: ${issue.message}`,
     [issue]
   )
-}
-
-function snapStart(value: number, cues: TranscriptCue[], bounds: Bounds) {
-  if (cues.length === 0) return value
-  const candidates = cues.map((cue) => cue.startSec).filter((candidate) => candidate <= bounds.endSec)
-  if (candidates.length === 0) return value
-  return clamp(nearest(value, candidates), bounds)
-}
-
-function snapEnd(value: number, cues: TranscriptCue[], bounds: Bounds) {
-  if (cues.length === 0) return value
-  const candidates = cues.map((cue) => cue.endSec).filter((candidate) => candidate >= bounds.startSec)
-  if (candidates.length === 0) return value
-  return clamp(nearest(value, candidates), bounds)
-}
-
-function nearest(value: number, candidates: number[]) {
-  return candidates.reduce((closest, candidate) =>
-    Math.abs(candidate - value) < Math.abs(closest - value) ? candidate : closest
-  )
-}
-
-function clamp(value: number, bounds: Bounds) {
-  return Math.min(bounds.endSec, Math.max(bounds.startSec, value))
 }
 
 function dedupeKeyPoints(points: VideoAnalysisKeyPoint[]) {

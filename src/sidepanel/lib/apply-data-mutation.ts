@@ -41,7 +41,7 @@ export async function applySidepanelDataMutation(
   if (mutation.type === "delete-video-data") {
     const matchesWorkspace = workspace.analysisContentKey === mutation.contentKey
       || workspace.transcriptContentKey === mutation.contentKey
-      || workspace.videoContextContentKey === mutation.contentKey
+      || (!workspace.analysisContentKey && !workspace.transcriptContentKey && workspace.videoContextContentKey === mutation.contentKey)
     if (matchesWorkspace) {
       effects.invalidateWorkspace(true)
       effects.clearAnalysis()

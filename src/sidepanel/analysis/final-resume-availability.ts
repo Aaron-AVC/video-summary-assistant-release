@@ -2,6 +2,7 @@ import {
   FINAL_CHECKPOINT_TTL_MS,
   type FinalCheckpointMetadata,
 } from "@/features/analysis/lib/final-resume-checkpoint"
+import { hasDocumentEvidence } from "@/lib/persistence/cache-identity"
 
 /**
  * Content-free identity of the source a checkpoint belongs to. It mirrors the
@@ -10,6 +11,7 @@ import {
  * resume entry immediately.
  */
 export type FinalResumeIdentity = {
+  localSourceId?: string
   sourceTabId: number | null
   contentKey: string | null
   partId: string | null
@@ -20,7 +22,7 @@ export type FinalResumeIdentity = {
   analysisPresetId: string
 }
 
-export type FinalResumePhase = "available" | "resuming" | "saving" | "unavailable"
+export type FinalResumePhase = "available" | "checking" | "resuming" | "saving" | "unavailable"
 
 export type FinalResumeHideReason =
   | "no-checkpoint"
@@ -44,6 +46,7 @@ export type FinalResumeStatus = {
 }
 
 export type FinalResumeView = {
+  regeneration?: boolean
   visible: boolean
   canStart: boolean
   phaseLabel: FinalResumePhase
@@ -84,10 +87,15 @@ function identityMismatchReason(
 ): FinalResumeHideReason | null {
   if (expected.sourceTabId !== current.sourceTabId) return "tab-changed"
   if (expected.contentKey !== current.contentKey) return "content-key-changed"
+  if (current.contentKey?.startsWith("document:")) {
+    if (current.sourceTabId !== null) return "tab-changed"
+    if (!hasDocumentEvidence({ ...current, contentKey: current.contentKey })) return "transcript-changed"
+  }
   if (expected.partId !== current.partId) return "part-changed"
   if (expected.title !== current.title) return "title-changed"
   if (expected.durationSec !== current.durationSec) return "duration-changed"
-  if (expected.transcriptFingerprint !== current.transcriptFingerprint) return "transcript-changed"
+  if (expected.localSourceId !== current.localSourceId
+    || expected.transcriptFingerprint !== current.transcriptFingerprint) return "transcript-changed"
   if (expected.providerProfileId !== current.providerProfileId) return "provider-changed"
   if (expected.analysisPresetId !== current.analysisPresetId) return "preset-changed"
   return null
@@ -116,6 +124,7 @@ export function createFinalResumeAvailability(
       reason: FinalResumeHideReason | null,
     ): FinalResumeView => ({
       visible,
+      regeneration: metadata.regeneration,
       canStart: visible && phase === "available",
       phaseLabel: phase,
       remainingMinutes: metadata.expiresAt === null
@@ -127,7 +136,7 @@ export function createFinalResumeAvailability(
       reason,
     })
 
-    if (phase === "resuming" || phase === "saving") {
+    if (phase === "checking" || phase === "resuming" || phase === "saving") {
       return base(true, null)
     }
     if (metadata.state === "empty") return base(false, "no-checkpoint")
@@ -198,6 +207,7 @@ export function describeFinalResumeAvailability(input: {
   const visible = input.reason === null
   return {
     visible,
+    regeneration: input.metadata.regeneration,
     canStart: visible && input.phase === "available" && !input.hasConflict,
     phaseLabel: input.phase,
     remainingMinutes: input.remainingMinutes,

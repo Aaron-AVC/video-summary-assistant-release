@@ -1,16 +1,26 @@
-import { normalizeBilibiliSubtitleUrl } from "@/features/platform/bilibili/bilibili-transport"
+import { classifyBilibiliSubtitleResource } from "@/features/platform/bilibili/bilibili-transport"
 
-export type SubtitleViewTrack = {
+export type SubtitleTrack = {
   id: string
   language: string
   label: string
-  url: string
+  /** Null identifies a recognized intermediate resource. */
+  url: string | null
   source: "manual" | "auto" | "unknown"
   order: number
+  requiresLogin?: boolean
+}
+
+export type SubtitleViewDiscovery = {
+  tracks: SubtitleTrack[]
+  hasLoginRequiredTrack: boolean
 }
 
 const MAX_PROTOBUF_BYTES = 8 * 1024 * 1024
 const MAX_PROTOBUF_FIELDS = 4096
+const MAX_PROTOBUF_FIELD_NUMBER = 0x1fffffff
+const MAX_JSON_DEPTH = 64
+const MAX_JSON_VALUES = 4096
 
 /**
  * Decodes the small subset of the subtitle/web/view response needed by V1.
@@ -18,56 +28,90 @@ const MAX_PROTOBUF_FIELDS = 4096
  * accepting both keeps the transport boundary deterministic without adding a
  * general protobuf dependency.
  */
-export function decodeSubtitleViewTracks(input: ArrayBuffer | Uint8Array | string): SubtitleViewTrack[] {
+export class SubtitleViewDecodeError extends Error {
+  constructor(message = "Invalid modern subtitle response") {
+    super(message)
+    this.name = "SubtitleViewDecodeError"
+  }
+}
+
+export function decodeSubtitleViewTracks(input: ArrayBuffer | Uint8Array | string): SubtitleViewDiscovery {
   if (typeof input === "string") {
+    if (!isWithinJsonByteLimit(input)) throw new SubtitleViewDecodeError("Modern subtitle JSON exceeds the byte limit")
     try {
       return mapTrackCandidates(JSON.parse(input))
-    } catch {
-      return []
+    } catch (error) {
+      if (error instanceof SubtitleViewDecodeError) throw error
+      throw new SubtitleViewDecodeError("Modern subtitle JSON is malformed")
     }
   }
 
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input)
-  if (bytes.byteLength === 0 || bytes.byteLength > MAX_PROTOBUF_BYTES) return []
-  if (looksLikeUtf8Json(bytes)) {
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_PROTOBUF_BYTES) {
+    throw new SubtitleViewDecodeError("Modern subtitle response is empty or exceeds the byte limit")
+  }
+  const json = tryParseSubtitleViewJson(bytes)
+  if (json !== undefined) {
     try {
-      return mapTrackCandidates(JSON.parse(new TextDecoder().decode(bytes)))
-    } catch {
-      return []
+      return mapTrackCandidates(json)
+    } catch (error) {
+      if (error instanceof SubtitleViewDecodeError) throw error
+      throw new SubtitleViewDecodeError("Modern subtitle JSON is malformed")
     }
   }
 
   try {
-    const envelope = parseFields(bytes)
-    const tracks: SubtitleViewTrack[] = []
-    for (const dataField of envelope) {
-      if (dataField.fieldNumber !== 1 || dataField.wireType !== 2 || !(dataField.value instanceof Uint8Array)) continue
-      const dataFields = parseFields(dataField.value)
+    const fieldBudget = { count: 0 }
+    const envelope = parseFields(bytes, fieldBudget)
+    const dataMessages = envelope.filter((field) => field.fieldNumber === 1)
+    if (dataMessages.length === 0) {
+      throw new SubtitleViewDecodeError("Modern subtitle envelope has no recognized data message")
+    }
+    const tracks: SubtitleTrack[] = []
+    for (const dataField of dataMessages) {
+      if (dataField.wireType !== 2 || !(dataField.value instanceof Uint8Array)) {
+        throw new SubtitleViewDecodeError("Modern subtitle envelope has an invalid data field")
+      }
+      const dataFields = parseFields(dataField.value, fieldBudget)
       for (const trackField of dataFields) {
-        if (trackField.fieldNumber !== 3 || trackField.wireType !== 2 || !(trackField.value instanceof Uint8Array)) continue
-        const candidate = mapProtobufTrack(parseFields(trackField.value), tracks.length)
+        if (trackField.fieldNumber !== 3) continue
+        if (trackField.wireType !== 2 || !(trackField.value instanceof Uint8Array)) {
+          throw new SubtitleViewDecodeError("Modern subtitle list has an invalid track field")
+        }
+        const candidate = mapProtobufTrack(parseFields(trackField.value, fieldBudget), tracks.length)
         if (candidate) tracks.push(candidate)
       }
     }
-    return dedupeTracks(tracks)
-  } catch {
-    return []
+    return { tracks: dedupeTracks(tracks), hasLoginRequiredTrack: false }
+  } catch (error) {
+    if (error instanceof SubtitleViewDecodeError) throw error
+    throw new SubtitleViewDecodeError("Modern subtitle Protobuf is malformed")
   }
 }
 
-function mapProtobufTrack(fields: ProtoField[], order: number): SubtitleViewTrack | null {
-  const id = numericField(fields, 1)
+function mapProtobufTrack(fields: ProtoField[], order: number): SubtitleTrack | null {
+  if (fields.some((field) =>
+    (field.fieldNumber === 1 && field.wireType !== 0)
+    || (field.fieldNumber === 2 && field.wireType !== 2)
+  )) throw new SubtitleViewDecodeError("Subtitle track ID has an invalid protobuf wire type")
+
+  const numericId = bigintField(fields, 1)
+  const stringIdValue = rawStringField(fields, 2)
+  const stringId = stringIdValue === null ? null : normalizeExactId(stringIdValue)
+  if (stringIdValue !== null && stringId === null) return null
+  if (numericId !== null && stringId !== null && stringId !== numericId.toString()) return null
+  const id = stringId ?? (numericId === null ? String(order + 1) : numericId.toString())
   const language = stringField(fields, 3)
   const label = stringField(fields, 4) || stringField(fields, 8) || language
-  const url = normalizeBilibiliSubtitleUrl(stringField(fields, 5))
-  if (!url) return null
-  const subtitleType = numericField(fields, 7)
+  const resource = classifyBilibiliSubtitleResource(stringField(fields, 5))
+  if (resource.kind === "invalid") return null
+  const subtitleType = bigintField(fields, 7)
   return {
-    id: id === null ? stringField(fields, 2) || String(order + 1) : String(id),
+    id,
     language,
     label,
-    url,
-    source: subtitleType === 1 || isAutoSubtitle(language, label) ? "auto" : "manual",
+    url: resource.kind === "direct" ? resource.url : null,
+    source: subtitleType === 1n || isAutoSubtitle(language, label) ? "auto" : "manual",
     order,
   }
 }
@@ -75,18 +119,24 @@ function mapProtobufTrack(fields: ProtoField[], order: number): SubtitleViewTrac
 type ProtoField = {
   fieldNumber: number
   wireType: number
-  value: string | Uint8Array | number
+  value: string | Uint8Array | bigint | number
 }
 
-function parseFields(bytes: Uint8Array): ProtoField[] {
+function parseFields(bytes: Uint8Array, budget: { count: number }): ProtoField[] {
   const fields: ProtoField[] = []
   let offset = 0
-  while (offset < bytes.length && fields.length < MAX_PROTOBUF_FIELDS) {
+  while (offset < bytes.length) {
+    if (budget.count >= MAX_PROTOBUF_FIELDS) throw new Error("protobuf field limit exceeded")
+    budget.count += 1
     const key = readVarint(bytes, offset)
     offset = key.offset
-    const fieldNumber = Math.floor(key.value / 8)
-    const wireType = key.value % 8
-    if (fieldNumber <= 0) throw new Error("invalid protobuf field")
+    const fieldNumberValue = key.value >> 3n
+    const wireTypeValue = key.value & 7n
+    if (fieldNumberValue === 0n || fieldNumberValue > BigInt(MAX_PROTOBUF_FIELD_NUMBER)) {
+      throw new Error("invalid protobuf field")
+    }
+    const fieldNumber = Number(fieldNumberValue)
+    const wireType = Number(wireTypeValue)
 
     if (wireType === 0) {
       const value = readVarint(bytes, offset)
@@ -103,8 +153,10 @@ function parseFields(bytes: Uint8Array): ProtoField[] {
     if (wireType === 2) {
       const length = readVarint(bytes, offset)
       offset = length.offset
-      const end = offset + length.value
-      if (end > bytes.length) throw new Error("truncated protobuf bytes")
+      const available = bytes.length - offset
+      if (length.value > BigInt(available)) throw new Error("truncated protobuf bytes")
+      const byteLength = Number(length.value)
+      const end = offset + byteLength
       const value = bytes.slice(offset, end)
       offset = end
       fields.push({
@@ -125,63 +177,124 @@ function parseFields(bytes: Uint8Array): ProtoField[] {
   return fields
 }
 
-function readVarint(bytes: Uint8Array, start: number): { value: number; offset: number } {
-  let value = 0
-  let shift = 0
+function readVarint(bytes: Uint8Array, start: number): { value: bigint; offset: number } {
+  let value = 0n
   let offset = start
-  while (offset < bytes.length && shift <= 53) {
+  for (let index = 0; index < 10; index += 1) {
+    if (offset >= bytes.length) throw new Error("truncated protobuf varint")
     const byte = bytes[offset++]!
-    value += (byte & 0x7f) * 2 ** shift
+    if (index === 9 && byte > 1) throw new Error("protobuf uint64 overflow")
+    value |= BigInt(byte & 0x7f) << BigInt(index * 7)
     if ((byte & 0x80) === 0) return { value, offset }
-    shift += 7
   }
   throw new Error("invalid protobuf varint")
 }
 
+function rawStringField(fields: ProtoField[], fieldNumber: number): string | null {
+  let value: string | null = null
+  for (const candidate of fields) {
+    if (candidate.fieldNumber === fieldNumber && candidate.wireType === 2 && typeof candidate.value === "string") {
+      value = candidate.value
+    }
+  }
+  return value
+}
+
 function stringField(fields: ProtoField[], fieldNumber: number): string {
-  const field = fields.find((candidate) => candidate.fieldNumber === fieldNumber && candidate.wireType === 2)
-  if (typeof field?.value === "string") return field.value.trim()
-  return ""
+  return rawStringField(fields, fieldNumber)?.trim() ?? ""
 }
 
-function numericField(fields: ProtoField[], fieldNumber: number): number | null {
-  const value = fields.find((candidate) => candidate.fieldNumber === fieldNumber && candidate.wireType === 0)?.value
-  return typeof value === "number" ? value : null
+function bigintField(fields: ProtoField[], fieldNumber: number): bigint | null {
+  let value: bigint | null = null
+  for (const candidate of fields) {
+    if (candidate.fieldNumber === fieldNumber && candidate.wireType === 0 && typeof candidate.value === "bigint") {
+      value = candidate.value
+    }
+  }
+  return value
 }
 
-function mapTrackCandidates(value: unknown): SubtitleViewTrack[] {
-  const candidates: SubtitleViewTrack[] = []
+function mapTrackCandidates(value: unknown): SubtitleViewDiscovery {
+  const candidates: SubtitleTrack[] = []
+  let foundSubtitleCollection = false
+  let hasLoginRequiredTrack = false
   walkObjects(value, (record) => {
-    const url = normalizeBilibiliSubtitleUrl(record.subtitle_url ?? record.subtitleUrl ?? record.url)
-    if (!url) return
+    if (Object.prototype.hasOwnProperty.call(record, "subtitles")) {
+      if (!Array.isArray(record.subtitles)) {
+        throw new SubtitleViewDecodeError("Modern subtitle JSON has an invalid subtitle collection")
+      }
+      foundSubtitleCollection = true
+      if (record.subtitles.length > MAX_JSON_VALUES) {
+        throw new SubtitleViewDecodeError("Modern subtitle JSON exceeds the value limit")
+      }
+      hasLoginRequiredTrack ||= record.subtitles.some((candidate) =>
+        isRecord(candidate) && requiresSubtitleLogin(candidate),
+      )
+    }
+    const resource = classifyBilibiliSubtitleResource(
+      record.subtitle_url, record.subtitleUrl, record.url, record.subtitle_url_v2, record.subtitleUrlV2,
+    )
+    if (resource.kind === "invalid") return
     const language = textValue(record.lan ?? record.language ?? record.lang)
     const label = textValue(record.lan_doc ?? record.lanDoc ?? record.label ?? record.name)
+    const id = normalizeJsonId(record.id, candidates.length + 1)
+    if (id === null) return
+    const requiresLogin = requiresSubtitleLogin(record)
+    hasLoginRequiredTrack ||= requiresLogin
     candidates.push({
-      id: textValue(record.id) || String(candidates.length + 1),
+      id,
       language,
       label,
-      url,
+      url: resource.kind === "direct" ? resource.url : null,
       source: isAutoSubtitle(language, label) ? "auto" : "manual",
       order: candidates.length,
+      ...(requiresLogin ? { requiresLogin: true } : {}),
     })
   })
-  return dedupeTracks(candidates)
+  if (!foundSubtitleCollection) {
+    throw new SubtitleViewDecodeError("Modern subtitle JSON has no recognized subtitle collection")
+  }
+  return { tracks: dedupeTracks(candidates), hasLoginRequiredTrack }
+}
+
+function requiresSubtitleLogin(record: Record<string, unknown>): boolean {
+  return record.need_login_subtitle === true || record.needLoginSubtitle === true
 }
 
 function walkObjects(value: unknown, visitor: (record: Record<string, unknown>) => void): void {
-  if (Array.isArray(value)) {
-    for (const entry of value) walkObjects(entry, visitor)
-    return
+  const pending: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }]
+  let visited = 0
+  while (pending.length > 0) {
+    const current = pending.pop()!
+    visited += 1
+    if (visited > MAX_JSON_VALUES) throw new Error("JSON value limit exceeded")
+    if (current.depth > MAX_JSON_DEPTH) throw new Error("JSON nesting limit exceeded")
+    const enqueue = (child: unknown) => {
+      if (visited + pending.length >= MAX_JSON_VALUES) {
+        throw new Error("JSON value limit exceeded")
+      }
+      pending.push({ value: child, depth: current.depth + 1 })
+    }
+    if (Array.isArray(current.value)) {
+      for (let index = current.value.length - 1; index >= 0; index -= 1) {
+        enqueue(current.value[index])
+      }
+      continue
+    }
+    if (!isRecord(current.value)) continue
+    visitor(current.value)
+    for (const key in current.value) {
+      if (Object.prototype.hasOwnProperty.call(current.value, key)) {
+        enqueue(current.value[key])
+      }
+    }
   }
-  if (!isRecord(value)) return
-  visitor(value)
-  for (const child of Object.values(value)) walkObjects(child, visitor)
 }
 
-function dedupeTracks(tracks: SubtitleViewTrack[]): SubtitleViewTrack[] {
+function dedupeTracks(tracks: SubtitleTrack[]): SubtitleTrack[] {
   const seen = new Set<string>()
   return tracks.filter((track) => {
-    const key = `${track.url}|${track.language}|${track.label}`
+    const key = `${track.url}|${track.language}|${track.label}|${track.requiresLogin === true}`
     if (seen.has(key)) return false
     seen.add(key)
     return true
@@ -208,9 +321,35 @@ function isPrintableUtf8(bytes: Uint8Array): boolean {
   }
 }
 
-function looksLikeUtf8Json(bytes: Uint8Array): boolean {
-  const text = new TextDecoder().decode(bytes.slice(0, 32)).trimStart()
-  return text.startsWith("{") || text.startsWith("[")
+export function tryParseSubtitleViewJson(bytes: Uint8Array): unknown {
+  if (bytes.byteLength > MAX_PROTOBUF_BYTES) return undefined
+  const text = new TextDecoder().decode(bytes).trimStart()
+  if (!text.startsWith("{") && !text.startsWith("[")) return undefined
+  try {
+    return JSON.parse(text)
+  } catch {
+    // A protobuf length byte can look like a JSON delimiter after its 0x0a field key.
+    return undefined
+  }
+}
+
+const MAX_UINT64 = (1n << 64n) - 1n
+
+function normalizeExactId(value: string): string | null {
+  if (!/^(?:0|[1-9]\d{0,19})$/.test(value)) return null
+  return BigInt(value) <= MAX_UINT64 ? value : null
+}
+
+function normalizeJsonId(value: unknown, fallback: number): string | null {
+  if (value === undefined || value === null) return String(fallback)
+  if (typeof value === "string") return normalizeExactId(value)
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value)
+  return null
+}
+
+function isWithinJsonByteLimit(value: string): boolean {
+  if (value.length > MAX_PROTOBUF_BYTES) return false
+  return new TextEncoder().encode(value).byteLength <= MAX_PROTOBUF_BYTES
 }
 
 function textValue(value: unknown): string {

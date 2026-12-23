@@ -4,9 +4,25 @@ export type TranscriptSource =
   | "in_page"
   | "transcript_panel"
 
+export type YouTubeTerminalReason =
+  | "youtube_access_denied"
+  | "youtube_rate_limited"
+
+export function youtubeTerminalReason(status: number): YouTubeTerminalReason | undefined {
+  if (status === 401 || status === 403) return "youtube_access_denied"
+  if (status === 429) return "youtube_rate_limited"
+}
+
 export type TranscriptUnsupportedReason =
   | "captions_unavailable"
   | "transcript_request_failed"
+  | YouTubeTerminalReason
+  | "bilibili_login_required"
+  | "bilibili_access_denied"
+  | "bilibili_rate_limited"
+  | "bilibili_retry_cooldown_active"
+  | "subtitle_login_required"
+  | "subtitle_access_denied"
 
 export type TranscriptTrack = {
   languageCode: string
@@ -50,16 +66,18 @@ export type ParsedVttCue = TranscriptCue & {
 export class TranscriptUnsupportedError extends Error {
   readonly reason: TranscriptUnsupportedReason
   readonly details?: string
+  readonly httpStatus?: number
 
-  constructor(reason: TranscriptUnsupportedReason, details?: string) {
+  constructor(reason: TranscriptUnsupportedReason, details?: string, httpStatus?: number) {
     const message = details
       ? `${reason}: ${details}`
       : `Transcript unsupported: ${reason}`
 
-    super(message)
+    super((httpStatus || reason === "bilibili_retry_cooldown_active") && details ? details : message)
     this.name = "TranscriptUnsupportedError"
     this.reason = reason
     this.details = details
+    this.httpStatus = httpStatus
   }
 }
 
@@ -85,6 +103,7 @@ export type FetchLike = (
   ok: boolean
   status: number
   statusText: string
+  headers?: Pick<Headers, "get">
   text(): Promise<string>
   arrayBuffer?: () => Promise<ArrayBuffer>
 }>

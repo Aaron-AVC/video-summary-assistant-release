@@ -1,15 +1,7 @@
-import { CheckCircle2, ListChecks, Play } from "lucide-react"
+import { Play } from "lucide-react"
 
 import type { AnalysisKeyPoint } from "@/features/analysis/lib/analysis-schema"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle
-} from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useI18n } from "@/lib/i18n/i18n-provider"
 
@@ -35,60 +27,62 @@ export function KeyPointsList({
 }: KeyPointsListProps) {
   const { t } = useI18n()
   return (
-    <Card className="min-w-0 overflow-hidden border-border/70 bg-card/95">
-      <CardHeader className="p-4">
-        <CardDescription className="flex items-center gap-2 text-xs font-medium uppercase text-primary">
-          <ListChecks className="h-3.5 w-3.5" />
+    <section className="min-w-0 space-y-2 border-t border-border pt-3.5">
+      <div className="flex min-w-0 items-baseline justify-between gap-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
           {t("overview.keyPoints")}
-        </CardDescription>
-        <CardTitle className="text-base">{t("overview.scanJump")}</CardTitle>
-      </CardHeader>
-      <CardContent className="p-4 pt-0">
-        {isLoading ? (
-          <div className="flex flex-col gap-2">
-            <Skeleton className="h-12 w-full rounded-lg" />
-            <Skeleton className="h-12 w-full rounded-lg" />
-            <Skeleton className="h-12 w-[88%] rounded-lg" />
-          </div>
-        ) : (
-          <ul className="flex flex-col gap-2">
-            {keyPoints.map((point, index) => (
-              <li
-                key={`kp-${index}`}
-                className="flex min-w-0 gap-3 rounded-lg border border-border/70 bg-background/80 p-3">
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-                <div className="flex min-w-0 flex-1 flex-col gap-2">
-                  <span className="max-w-full text-sm leading-6 text-muted-foreground [overflow-wrap:anywhere]">{point.text}</span>
-                  {hasJumpRange(point) ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="secondary" className="rounded-full px-2 py-0.5">
-                        {formatTimestamp(point.startSec)} - {formatTimestamp(point.endSec)}
-                      </Badge>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-8 gap-2"
-                        onClick={() => onJump(point.startSec)}>
-                        <Play data-icon="inline-start" />
-                        {t("overview.jump")}
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              </li>
-            ))}
-            {keyPoints.length === 0 ? (
-              <li className="rounded-lg border border-dashed border-border/70 bg-background/60 p-4 text-sm text-muted-foreground">
-                {t("overview.runPoints")}
-              </li>
-            ) : null}
-          </ul>
-        )}
-        <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground">
-          <span>{t("overview.readable")}</span>
-          <Badge variant="secondary">{t("overview.itemCount", { count: keyPoints.length })}</Badge>
+        </h3>
+        <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+          {t("overview.itemCount", { count: keyPoints.length })}
+        </span>
+      </div>
+      {isLoading ? (
+        <div className="flex flex-col gap-2 pt-1">
+          <Skeleton className="h-10 w-full rounded-md" />
+          <Skeleton className="h-10 w-full rounded-md" />
+          <Skeleton className="h-10 w-[88%] rounded-md" />
         </div>
-      </CardContent>
-    </Card>
+      ) : (
+        <ul className="divide-y divide-border/60">
+          {keyPoints.map((point, index) => (
+            <li
+              key={`kp-${index}`}
+              className="flex min-w-0 items-start gap-2.5 py-2.5 first:pt-1 last:pb-0"
+            >
+              <span className="mt-1 font-mono text-[11px] font-medium tabular-nums text-muted-foreground">
+                {String(index + 1).padStart(2, "0")}
+              </span>
+              <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                <span className="max-w-full text-[13.5px] leading-6 text-foreground/95 [overflow-wrap:anywhere]">
+                  {point.text}
+                </span>
+                {hasJumpRange(point) ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                      {formatTimestamp(point.startSec)} – {formatTimestamp(point.endSec)}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="h-6 gap-1 px-2 text-[11px] text-foreground hover:bg-accent"
+                      onClick={() => onJump(point.startSec)}
+                    >
+                      <Play className="h-3 w-3" aria-hidden />
+                      {t("overview.jump")}
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            </li>
+          ))}
+          {keyPoints.length === 0 ? (
+            <li className="py-2 text-xs text-muted-foreground">
+              {t("overview.runPoints")}
+            </li>
+          ) : null}
+        </ul>
+      )}
+    </section>
   )
 }

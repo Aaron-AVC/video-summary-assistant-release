@@ -4,6 +4,8 @@ import type {
   AnalysisRunEntity,
   AnalysisCacheEntity,
   KnowledgeItemEntity,
+  LocalTranscriptEntity,
+  TranscriptSelectionEntity,
   QaAnswerEntity,
   QaMessageEntity,
   QaThreadEntity,
@@ -53,6 +55,9 @@ export const STORE_SCHEMAS = MIGRATION_BLOCKS.reduce<Record<string, string>>(
 )
 
 export type DatabaseSchema = {
+  localTranscripts: Table<LocalTranscriptEntity, string>
+  transcriptSelections: Table<TranscriptSelectionEntity, string>
+  transcriptDeleteGenerations: Table<{ scope: string, generation: string }, string>
   providerConfigs: Table<ProviderConfigEntity, string>
   transcriptSnapshots: Table<TranscriptSnapshotEntity, string>
   analysisRuns: Table<AnalysisRunEntity, string>

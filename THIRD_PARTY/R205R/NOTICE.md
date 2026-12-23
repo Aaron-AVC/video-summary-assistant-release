@@ -1,0 +1,10 @@
+# Bilibili source references
+
+The earlier R2-05R subtitle address conversion table has been removed from this version. The references below preserve the attribution and license texts for the reviewed sources.
+
+- **Rx12453345/dsh-bilibili-pro**, `c3c2fe9382b12913500d15778fc065890df3487a`. The implementation review consulted `lib/subtitle-url.js`. Its `NOTICE` credits the web player for the conversion constants. Its third-party notice identifies `dsh-bilibili-summary 0.1.3` as a baseline for the subtitle conversion. The MIT copyright and permission notice accompanies this file in [dsh-bilibili-pro/LICENSE](dsh-bilibili-pro/LICENSE).
+- **QC3284/BBDown-Go**, `13533dee812e312f82f55e129bb77b73e4792986`. The implementation review consulted this resolver. Its source attributes the conversion to BBDownT. All three copyright notices appear in [BBDown-Go/LICENSE](BBDown-Go/LICENSE).
+- **LOVAHE/BBDownT**, `af7a9c1c98b476859ca2f1242084e79e1eb2f2c6`. This is the upstream identified by BBDown-Go. The comparison used resolver bytes from ancestor commits `b41a63c1a7c91816420ab54e72f112ca3666f2ba` and `14cd6901c6ec014a2902902e47f3cb0b5034a092`. The license at the pinned tip and both ancestors has the same bytes. See [BBDownT/LICENSE](BBDownT/LICENSE).
+- **ymt200120/bili-subtitle**, `cf6c8f637515bfde8dc5a730024f3cd1da8af3ad`. The implementation review consulted this project. Its bounded wire decoder and the project decoder share a short BigInt expression. Direct copying and the extent of any adopted expression remain undetermined. See [bili-subtitle/LICENSE](bili-subtitle/LICENSE).
+
+These MIT texts retain the terms and credits for the respective implementations. The four repositories are source references. Their presence here makes no claim that their complete programs or dependencies are distributed. The existing Task 3 BiliScript attribution and V24 dependency notices retain their original scope. VSA-CL 1.0 applies only to project-owned or otherwise authorized portions. This source notice confers no platform rights or publication approval.

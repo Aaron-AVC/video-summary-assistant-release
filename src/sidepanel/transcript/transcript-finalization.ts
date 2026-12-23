@@ -100,6 +100,9 @@ export function buildTranscriptCacheWrite({
     fingerprintVersion: TRANSCRIPT_FINGERPRINT_VERSION,
     language: result.transcript.language ?? null,
     sourceUrl: result.transcript.raw?.sourceUrl ?? null,
+    ...(result.transcript.bilibiliResourceKey
+      ? { bilibiliResourceKey: result.transcript.bilibiliResourceKey }
+      : {}),
     rawVtt: result.transcript.raw?.text ?? null,
     cues: result.transcript.segments,
     createdAt: now,
@@ -162,6 +165,9 @@ export function buildAnalysisTaskTranscriptCacheWrite({
     fingerprintVersion: TRANSCRIPT_FINGERPRINT_VERSION,
     language: transcript.language ?? null,
     sourceUrl: transcript.raw?.sourceUrl ?? null,
+    ...(transcript.bilibiliResourceKey
+      ? { bilibiliResourceKey: transcript.bilibiliResourceKey }
+      : {}),
     rawVtt: transcript.raw?.text ?? null,
     cues: transcript.segments,
     createdAt: now,

@@ -21,6 +21,9 @@ import type {
 } from "@/lib/schemas/persistence"
 
 export class YoutubeSummarizerDatabase extends Dexie {
+  localTranscripts!: DatabaseSchema["localTranscripts"]
+  transcriptSelections!: DatabaseSchema["transcriptSelections"]
+  transcriptDeleteGenerations!: DatabaseSchema["transcriptDeleteGenerations"]
   providerConfigs!: Table<ProviderConfigEntity, string>
   transcriptSnapshots!: Table<TranscriptSnapshotEntity, string>
   analysisRuns!: Table<AnalysisRunEntity, string>
@@ -39,6 +42,9 @@ export class YoutubeSummarizerDatabase extends Dexie {
 
     registerMigrations(this)
 
+    this.localTranscripts = this.table("localTranscripts")
+    this.transcriptSelections = this.table("transcriptSelections")
+    this.transcriptDeleteGenerations = this.table("transcriptDeleteGenerations")
     this.providerConfigs = this.table("providerConfigs")
     this.transcriptSnapshots = this.table("transcriptSnapshots")
     this.analysisRuns = this.table("analysisRuns")

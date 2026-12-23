@@ -85,8 +85,9 @@ export function createSearchRepository(database: SearchDatabase = db as SearchDa
           readRows(database.qaMessages),
         ])
 
+      // Global results open videos. Standalone documents are searched in TranscriptTab.
       const completedRuns = parseAll(analysisRuns, parseWith<AnalysisRunEntity>(analysisRunSchema))
-        .filter((run) => run.status === "completed")
+        .filter((run) => run.status === "completed" && run.videoId !== null)
 
       const completedRunIds = new Set(completedRuns.map((run) => run.id))
 
@@ -95,14 +96,17 @@ export function createSearchRepository(database: SearchDatabase = db as SearchDa
         segmentSummaries,
         parseWith<SegmentSummaryEntity>(segmentSummarySchema),
       )) {
-        if (!completedRunIds.has(segment.analysisRunId)) continue
+        if (segment.videoId === null || !completedRunIds.has(segment.analysisRunId)) continue
         const bucket = segmentsByRunId.get(segment.analysisRunId) ?? []
         bucket.push(segment)
         segmentsByRunId.set(segment.analysisRunId, bucket)
       }
 
+      const threads = parseAll(qaThreads, parseWith<QaThreadEntity>(qaThreadSchema))
+      const documentThreadIds = new Set(threads.filter(thread => thread.videoId === null).map(thread => thread.id))
       const qaMessagesByThreadId = new Map<string, QaMessageEntity[]>()
       for (const message of parseAll(qaMessages, parseWith<QaMessageEntity>(qaMessageSchema))) {
+        if (documentThreadIds.has(message.threadId)) continue
         const bucket = qaMessagesByThreadId.get(message.threadId) ?? []
         bucket.push(message)
         qaMessagesByThreadId.set(message.threadId, bucket)
@@ -120,7 +124,7 @@ export function createSearchRepository(database: SearchDatabase = db as SearchDa
           knowledgeItems,
           parseWith<KnowledgeItemEntity>(knowledgeItemSchema),
         ),
-        qaThreads: parseAll(qaThreads, parseWith<QaThreadEntity>(qaThreadSchema)),
+        qaThreads: threads.filter(thread => thread.videoId !== null),
         qaMessagesByThreadId,
       }
     },

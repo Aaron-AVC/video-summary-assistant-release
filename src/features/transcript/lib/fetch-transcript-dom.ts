@@ -52,6 +52,7 @@ type TranscriptQueryRootLike = {
 }
 
 type FetchTranscriptDomOptions = {
+  signal?: AbortSignal
   document: Document
   metadata: TranscriptPageMetadata
   videoId?: string
@@ -59,6 +60,7 @@ type FetchTranscriptDomOptions = {
 }
 
 export async function fetchTranscriptDom({
+  signal,
   document,
   metadata,
   videoId = metadata.videoId,
@@ -70,7 +72,7 @@ export async function fetchTranscriptDom({
 
   if (rows.length === 0) {
     openTranscriptPanel(document)
-    rows = await waitForTranscriptRows(document, videoId)
+    rows = await waitForTranscriptRows(document, videoId, signal)
   }
 
   if (rows.length === 0) {
@@ -216,7 +218,7 @@ function firstText(element: TranscriptSegmentElementLike, selectors: string[]): 
   return ""
 }
 
-async function waitForTranscriptRows(document: Document, videoId: string): Promise<TranscriptSegmentElementLike[]> {
+async function waitForTranscriptRows(document: Document, videoId: string, signal?: AbortSignal): Promise<TranscriptSegmentElementLike[]> {
   const deadline = Date.now() + TRANSCRIPT_PANEL_TIMEOUT_MS
 
   while (Date.now() < deadline) {
@@ -225,7 +227,7 @@ async function waitForTranscriptRows(document: Document, videoId: string): Promi
     if (rows.length === 0 && container) rows = findTranscriptRows(document, videoId)
     if (rows.length > 0) return rows
 
-    await delay(TRANSCRIPT_PANEL_POLL_MS)
+    await delay(TRANSCRIPT_PANEL_POLL_MS, signal)
   }
 
   const container = findTranscriptContainer(document)
@@ -247,8 +249,19 @@ function createTranscriptRowsRoot(rows: TranscriptSegmentElementLike[]): Transcr
   }
 }
 
-function delay(milliseconds: number) {
-  return new Promise((resolve) => window.setTimeout(resolve, milliseconds))
+function delay(milliseconds: number, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  return new Promise<void>((resolve, reject) => {
+    const cancel = () => {
+      window.clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", cancel)
+      resolve()
+    }, milliseconds)
+    signal?.addEventListener("abort", cancel, { once: true })
+  })
 }
 
 function formatTimestamp(milliseconds: number) {

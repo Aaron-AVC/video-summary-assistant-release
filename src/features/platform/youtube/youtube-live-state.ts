@@ -18,6 +18,8 @@ export type YouTubeTimedtextCandidate = {
   languageCode: string
   format: string | null
   startTime: number
+  // Only a fresh, player-triggered reload belongs to the current operation.
+  responseStatus?: 401 | 403 | 429
 }
 
 export type YouTubeLivePlayerState = {
@@ -197,6 +199,7 @@ export function normalizeYouTubeLivePlayerState(
           || !ALLOWED_TIMEDTEXT_HOSTS.has(url.hostname.toLowerCase())
           || url.pathname !== "/api/timedtext"
           || videoId !== expectedVideoId
+          || url.searchParams.getAll("v").some(id => id !== expectedVideoId)
           || !languageCode
           || (rawCandidate.videoId !== null
             && rawCandidate.videoId !== undefined
@@ -244,7 +247,11 @@ export function normalizeYouTubeTimedtextCandidate(
     currentCaptionTrack: null,
     timedtextCandidates: [value],
   }, expectedVideoId)
-  return normalized?.timedtextCandidates[0] ?? null
+  const candidate = normalized?.timedtextCandidates[0]
+  if (!candidate || !isRecord(value)) return null
+  const status = value.responseStatus
+  if (status === 401 || status === 403 || status === 429) candidate.responseStatus = status
+  return candidate
 }
 
 /**
@@ -291,22 +298,28 @@ export async function refreshYouTubeCaptionResourceInMainWorld(
         || !/^[a-zA-Z0-9_-]{1,64}$/.test(entryLanguageCode)
       ) return null
       const startTime = Number.isFinite(entry.startTime) && entry.startTime >= 0 ? entry.startTime : 0
-      if (!(startTime > previousStartTime)) return null
+      const status = entry.responseStatus
+      const terminal = status === 401 || status === 403 || status === 429
+      // A same-tick refusal can stop the operation, but cannot authorize a new fetch.
+      if (startTime < previousStartTime || (startTime === previousStartTime && !terminal)) return null
       return {
         url: entry.name,
         videoId: entryVideoId,
         languageCode: entryLanguageCode,
         format: url.searchParams.get("fmt"),
         startTime,
+        ...(terminal ? { responseStatus: status } : {}),
       }
     } catch {
       return null
     }
   }
-  const findNewCandidate = (languageCode: string): YouTubeTimedtextCandidate | null => {
+  const findNewCandidate = (languageCode: string, existing: Set<PerformanceEntry>): YouTubeTimedtextCandidate | null => {
     const candidates: YouTubeTimedtextCandidate[] = []
     for (const entry of performance.getEntriesByType("resource")) {
+      if (existing.has(entry)) continue
       const candidate = readCandidate(entry as PerformanceResourceTiming, languageCode)
+      if (candidate?.responseStatus) return candidate
       if (candidate) candidates.push(candidate)
     }
     return candidates.sort((left, right) => {
@@ -336,14 +349,16 @@ export async function refreshYouTubeCaptionResourceInMainWorld(
     const currentCaptionTrack = readCurrentCaptionTrack(player?.getOption?.("captions", "track"))
     if (!currentCaptionTrack || typeof player?.setOption !== "function") return null
 
+    // Timestamps can be equal for unrelated resources. Exclude only pre-reload entries.
+    const existing = new Set(performance.getEntriesByType("resource"))
     player.setOption("captions", "reload", true)
-    const immediate = findNewCandidate(currentCaptionTrack.languageCode)
+    const immediate = findNewCandidate(currentCaptionTrack.languageCode, existing)
     if (immediate) return immediate
 
     const deadline = Date.now() + maxWaitMs
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs))
-      const candidate = findNewCandidate(currentCaptionTrack.languageCode)
+      const candidate = findNewCandidate(currentCaptionTrack.languageCode, existing)
       if (candidate) return candidate
     }
     return null

@@ -1,5 +1,6 @@
 import type { PlatformPageEnvironment } from "@/features/platform/adapter"
 import type { VideoPlatformAdapter } from "@/features/platform/adapter"
+import { currentPlayer } from "@/features/platform/current-player"
 import type {
   NativeChapter,
   VideoIdentity,
@@ -14,33 +15,60 @@ import {
   isSupportedBilibiliVideoUrl,
   isValidBvid,
 } from "@/features/platform/bilibili/bilibili-url"
-import { normalizeBilibiliSubtitleUrl } from "@/features/platform/bilibili/bilibili-transport"
+import { classifyBilibiliSubtitleResource } from "@/features/platform/bilibili/bilibili-transport"
 import { buildWbiSignedUrl, extractWbiKeys } from "@/features/platform/bilibili/wbi"
-import { decodeSubtitleViewTracks, type SubtitleViewTrack } from "@/features/platform/bilibili/subtitle-view"
+import {
+  decodeSubtitleViewTracks,
+  tryParseSubtitleViewJson,
+  type SubtitleTrack,
+  type SubtitleViewDiscovery,
+} from "@/features/platform/bilibili/subtitle-view"
 import type { WbiKeys } from "@/features/platform/bilibili/wbi"
+import { bilibiliRefusal, refusalRetryAt, type BilibiliRefusalCode } from "@/features/platform/bilibili/bilibili-refusal"
 import { createLogCollector } from "@/features/transcript/lib/transcript-log"
+import { sha256Hex } from "@/lib/persistence/cache-identity"
 
 export type BilibiliErrorCode =
+  | BilibiliRefusalCode
   | "unsupported_bilibili_url"
   | "invalid_bv"
   | "invalid_page_index"
   | "invalid_timestamp"
   | "metadata_fetch_failed"
   | "metadata_api_rejected"
+  | "bilibili_retry_cooldown_active"
   | "current_part_cid_missing"
   | "player_api_failed"
   | "player_api_rejected"
   | "no_subtitle_tracks"
+  | "subtitle_login_required"
+  | "subtitle_access_denied"
+  | "unsupported_subtitle_resource_format"
+  | "subtitle_api_failed"
+  | "subtitle_api_rejected"
   | "subtitle_cdn_failed"
   | "captions_unavailable"
   | "stale_part_request"
   | "bilibili_session_restricted"
 
 export class BilibiliAdapterError extends Error {
-  constructor(readonly code: BilibiliErrorCode, message: string) {
+  readonly retryAt?: number
+  readonly httpStatus?: number
+  constructor(readonly code: BilibiliErrorCode, message: string, options?: { retryAt?: number; httpStatus?: number }) {
     super(message)
     this.name = "BilibiliAdapterError"
+    this.retryAt = options?.retryAt
+    this.httpStatus = options?.httpStatus
   }
+}
+
+export function isBilibiliRefusal(error: unknown): error is BilibiliAdapterError & {
+  code: BilibiliRefusalCode | "bilibili_retry_cooldown_active" | "subtitle_login_required" | "subtitle_access_denied"
+} {
+  return error instanceof BilibiliAdapterError && [
+    "bilibili_login_required", "bilibili_access_denied", "bilibili_rate_limited",
+    "bilibili_retry_cooldown_active", "subtitle_login_required", "subtitle_access_denied",
+  ].includes(error.code)
 }
 
 type BilibiliPage = {
@@ -71,16 +99,195 @@ type BilibiliPageContext = {
   metadata: BilibiliMetadata
 }
 
-type SubtitleTrack = {
-  id: string
-  language: string
-  label: string
-  url: string
-  source: "manual" | "auto" | "unknown"
-  order: number
+type DirectSubtitleTrack = SubtitleTrack & { url: string }
+
+function accessibleDirectSubtitleTracks(tracks: SubtitleTrack[]): DirectSubtitleTrack[] {
+  const loginRequiredUrls = new Set(tracks.filter((track) => track.requiresLogin).map((track) => track.url))
+  return tracks.filter((track): track is DirectSubtitleTrack =>
+    track.url !== null && !loginRequiredUrls.has(track.url),
+  )
 }
 
-const metadataByDocument = new WeakMap<Document, Map<string, Promise<BilibiliMetadata>>>()
+function assertSupportedSubtitleFormat(tracks: SubtitleTrack[]): void {
+  if (tracks.some((track) => track.url === null)) {
+    throw new BilibiliAdapterError(
+      "unsupported_subtitle_resource_format",
+      "当前视频提供的字幕资源格式暂不受此扩展支持。",
+    )
+  }
+}
+
+type MetadataEntry = {
+  pending: Promise<BilibiliMetadata>
+  missingParts: Set<number>
+}
+const metadataByDocument = new WeakMap<Document, Map<string, MetadataEntry>>()
+// Same-identity callers may share a live in-flight read. Once its owner aborts,
+// a new caller must start a fresh request instead of inheriting stale work.
+const pendingOwners = new WeakMap<Promise<unknown>, AbortSignal>()
+const MAX_REFUSALS_PER_DOCUMENT = 32
+const refusedByDocument = new WeakMap<Document, { entries: Map<string, BilibiliAdapterError>; pauseUntil: number }>()
+
+function resourceKey(url: string): string {
+  const parsed = new URL(url)
+  parsed.searchParams.delete("wts")
+  parsed.searchParams.delete("w_rid")
+  parsed.searchParams.sort()
+  return parsed.toString()
+}
+
+// A cooldown controls NEW retries. A denial permanently invalidates in-flight
+// readers of the same resource, even if their responses outlive the cooldown.
+type Discovery = { dependencies: Set<string>; refused?: BilibiliAdapterError }
+const discoveries = new WeakMap<Document, Set<Discovery>>()
+
+function guardDiscovery<T>(read: (env: PlatformPageEnvironment) => Promise<T>) {
+  return async (env: PlatformPageEnvironment): Promise<T> => {
+    const readers = discoveries.get(env.document) ?? new Set<Discovery>()
+    discoveries.set(env.document, readers)
+    const operation: Discovery = { dependencies: new Set() }
+    readers.add(operation)
+    const trackResourceDependency = (input: string | URL) => {
+      operation.dependencies.add(resourceKey(String(input)))
+    }
+    const checkCurrent = () => {
+      env.checkCurrent?.()
+      env.signal?.throwIfAborted()
+      if (operation.refused) throw operation.refused
+    }
+    try {
+      const result = await read({
+        ...env,
+        trackResourceDependency,
+        fetch(input, init) {
+          trackResourceDependency(String(input))
+          return env.fetch(input, init)
+        },
+        checkCurrent,
+      })
+      // Every success, including a cached transport fallback, must still own
+      // its resources when it leaves the discovery boundary.
+      checkCurrent()
+      return result
+    } finally {
+      readers.delete(operation)
+    }
+  }
+}
+
+async function fetchResource(env: PlatformPageEnvironment, url: string) {
+  env.checkCurrent?.()
+  env.signal?.throwIfAborted()
+  const refused = activeRefusal(env.document, resourceKey(url), Date.now())
+  if (refused) throw refused
+  const response = await env.fetch(url, { method: "GET", credentials: "include", cache: "no-store", signal: env.signal })
+  // Known HTTP refusals take precedence even when their body is unreadable.
+  // Other error statuses may carry a terminal business code. Check that
+  // envelope before any caller can classify this as a transport failure.
+  assertNotRefused(env, url, response)
+  if (!response.ok) {
+    let payload: unknown
+    try {
+      // The Modern endpoint is transported as base64. Read decoded bytes
+      // there as well as on text endpoints before inspecting a JSON error.
+      const text = response.arrayBuffer
+        ? new TextDecoder().decode(await response.arrayBuffer())
+        : await response.text()
+      if (text.length <= MAX_BODY_LENGTH) payload = JSON.parse(text)
+    } catch {
+      // Keep the original HTTP failure for non-JSON or unavailable bodies.
+    }
+    env.checkCurrent?.()
+    env.signal?.throwIfAborted()
+    assertNotRefused(env, url, response, payload)
+  }
+  return response
+}
+
+function pruneRefusals(cache: { entries: Map<string, BilibiliAdapterError>; pauseUntil: number }, now: number) {
+  for (const [key, error] of cache.entries) {
+    if (!error.retryAt || error.retryAt <= now) cache.entries.delete(key)
+  }
+  if (cache.pauseUntil <= now) cache.pauseUntil = 0
+}
+
+function activeRefusal(document: Document, key: string, now: number): BilibiliAdapterError | null {
+  const cache = refusedByDocument.get(document)
+  if (!cache) return null
+  pruneRefusals(cache, now)
+  const refusal = cache.entries.get(key)
+  if (refusal) return refusal
+  if (cache.pauseUntil > now) {
+    return new BilibiliAdapterError(
+      "bilibili_retry_cooldown_active",
+      "Bilibili requests are temporarily paused while earlier retry intervals remain active. Wait before trying again.",
+      { retryAt: cache.pauseUntil },
+    )
+  }
+  return null
+}
+
+async function subtitleResourceKey(
+  context: BilibiliPageContext,
+  track: DirectSubtitleTrack,
+): Promise<string> {
+  return sha256Hex(JSON.stringify({
+    bvid: context.identity.videoId,
+    aid: context.metadata.aid,
+    cid: context.cid,
+    trackId: track.id,
+    language: track.language,
+    url: track.url,
+  }))
+}
+
+function assertNotRefused(
+  env: PlatformPageEnvironment, url: string,
+  response: { status: number; headers?: Pick<Headers, "get"> }, payload?: unknown,
+): void {
+  const refusal = bilibiliRefusal(response.status, payload, response.headers?.get("retry-after"))
+  if (!refusal) return
+  throw rememberRefusal(env, url, refusal)
+}
+
+function rememberRefusal(
+  env: PlatformPageEnvironment,
+  url: string,
+  refusal: { code: BilibiliRefusalCode | "subtitle_login_required"; message: string; retryAt: number; httpStatus?: number },
+): BilibiliAdapterError {
+  let cache = refusedByDocument.get(env.document)
+  if (!cache) {
+    cache = { entries: new Map(), pauseUntil: 0 }
+    refusedByDocument.set(env.document, cache)
+  }
+  const now = Date.now()
+  pruneRefusals(cache, now)
+  const key = resourceKey(url)
+  const previous = cache.entries.get(key)
+  const error = new BilibiliAdapterError(refusal.code, refusal.message, {
+    ...refusal,
+    retryAt: Math.max(refusal.retryAt, previous?.retryAt ?? 0),
+  })
+  for (const reader of discoveries.get(env.document) ?? []) {
+    if (reader.dependencies.has(key)) reader.refused ??= error
+  }
+  if (previous) {
+    cache.entries.set(key, error)
+    if (cache.pauseUntil > now) cache.pauseUntil = Math.max(cache.pauseUntil, error.retryAt ?? now)
+  } else if (cache.pauseUntil > now) {
+    cache.pauseUntil = Math.max(cache.pauseUntil, error.retryAt ?? now)
+  } else if (cache.entries.size < MAX_REFUSALS_PER_DOCUMENT) {
+    cache.entries.set(key, error)
+  } else {
+    cache.pauseUntil = Math.max(error.retryAt ?? now, ...[...cache.entries.values()].map(entry => entry.retryAt ?? now))
+  }
+  return error
+}
+
+function canReuse(pending: Promise<unknown>, env: PlatformPageEnvironment): boolean {
+  const owner = pendingOwners.get(pending)
+  return !owner || owner === env.signal || !owner.aborted
+}
 const API_BASE = "https://api.bilibili.com"
 const MAX_BODY_LENGTH = 8 * 1024 * 1024
 const WBI_KEY_TTL_MS = 10 * 60 * 1_000
@@ -94,6 +301,7 @@ export function resetWbiKeyCacheForTests(): void {
 
 export const bilibiliAdapter: VideoPlatformAdapter = {
   platform: "bilibili",
+  requiresActivePageSignal: true,
 
   canHandle(url) {
     return isSupportedBilibiliVideoUrl(url)
@@ -113,6 +321,10 @@ export const bilibiliAdapter: VideoPlatformAdapter = {
     }
   },
 
+  getMetadataObservationKey(url) {
+    return this.getVideoIdentity(url)?.contentKey ?? null
+  },
+
   async readVideoInfo(env) {
     const context = await resolveBilibiliPageContext(env)
     assertCurrentPage(env, context)
@@ -128,7 +340,7 @@ export const bilibiliAdapter: VideoPlatformAdapter = {
     }
   },
 
-  async getTranscript(env) {
+  getTranscript: guardDiscovery(async env => {
     const context = await resolveBilibiliPageContext(env)
     assertCurrentPage(env, context)
     const collector = env.diagnosticLoggingEnabled
@@ -140,10 +352,12 @@ export const bilibiliAdapter: VideoPlatformAdapter = {
       : await fetchSignedPlayerData(env, context)
     assertCurrentPage(env, context)
 
-    let tracks = mapSubtitleTracks(playerData.subtitle?.subtitles)
+    const playerTracks = mapSubtitleTracks(playerData.subtitle?.subtitles)
+    let tracks = accessibleDirectSubtitleTracks(playerTracks)
     let selectedStrategy = "signed_wbi"
-    let modernDiscovery: ModernSubtitleDiscovery = { tracks: [], httpStatus: null, apiCode: null }
+    let modernDiscovery: ModernSubtitleDiscovery | null = null
     if (tracks.length === 0) {
+      assertSupportedSubtitleFormat(playerTracks)
       modernDiscovery = collector
         ? await collector.logStep(
           "bilibili.subtitle_view",
@@ -152,14 +366,15 @@ export const bilibiliAdapter: VideoPlatformAdapter = {
         )
         : await fetchModernSubtitleTracks(env, context)
       assertCurrentPage(env, context)
-      tracks = modernDiscovery.tracks.map((track) => ({ ...track, order: track.order }))
+      tracks = accessibleDirectSubtitleTracks(modernDiscovery.tracks)
+      if (tracks.length === 0) assertSupportedSubtitleFormat(modernDiscovery.tracks)
       selectedStrategy = "modern_subtitle_view"
     }
     if (collector) {
       await collector.logStep(
         "bilibili.discovery.result",
         async () => true,
-        `wbi_http_status=${playerData.httpStatus}; wbi_api_code=${playerData.apiCode ?? "n/a"}; modern_http_status=${modernDiscovery.httpStatus ?? "n/a"}; modern_api_code=${modernDiscovery.apiCode ?? "n/a"}; requested_bvid=${context.identity.videoId}; requested_cid=${context.cid}; returned_bvid=${playerData.identity.bvid ?? ""}; returned_cid=${playerData.identity.cid ?? ""}; subtitle_track_count=${tracks.length}; need_login_subtitle=${String(playerData.needLoginSubtitle ?? false)}; selected_strategy=${tracks.length > 0 ? selectedStrategy : "none"}`,
+        `wbi_http_status=${playerData.httpStatus}; wbi_api_code=${playerData.apiCode ?? "n/a"}; modern_http_status=${modernDiscovery?.httpStatus ?? "n/a"}; modern_api_code=${modernDiscovery?.apiCode ?? "n/a"}; requested_bvid=${context.identity.videoId}; requested_cid=${context.cid}; returned_bvid=${playerData.identity.bvid ?? ""}; returned_cid=${playerData.identity.cid ?? ""}; subtitle_track_count=${tracks.length}; need_login_subtitle=${String(playerData.needLoginSubtitle ?? false)}; selected_strategy=${tracks.length > 0 ? selectedStrategy : "none"}`,
       )
     }
     if (tracks.length === 0) {
@@ -172,13 +387,26 @@ export const bilibiliAdapter: VideoPlatformAdapter = {
       collector?.finalize("all_failed")
       throw new BilibiliAdapterError("no_subtitle_tracks", "当前视频没有可用字幕。")
     }
+    const bilibiliResourceKey = await subtitleResourceKey(context, selected)
+    assertCurrentPage(env, context)
+    const cached = env.cachedTranscript
+    const cachedResult = cached?.bilibiliResourceKey === bilibiliResourceKey && cached.segments.length > 0
+      ? { segments: cached.segments, language: normalizeLanguage(selected.language), source: selected.source, bilibiliResourceKey }
+      : null
+    // Revalidate the CDN on each active acquisition, even in the same document.
+    // fetchResource checks the current cooldown before any network call.
     let subtitleResponse
     try {
-      subtitleResponse = await env.fetch(selected.url, { method: "GET", credentials: "include", cache: "no-store" })
-    } catch {
+      subtitleResponse = await fetchResource(env, selected.url)
+    } catch (error) {
+      if (isBilibiliRefusal(error)) throw error
+      env.checkCurrent?.()
+      env.signal?.throwIfAborted()
+      if (cachedResult) return cachedResult
       throw new BilibiliAdapterError("subtitle_cdn_failed", "Bilibili 字幕服务暂时无法读取字幕。")
     }
     if (!subtitleResponse.ok) {
+      if (cachedResult) return cachedResult
       throw new BilibiliAdapterError(
         "subtitle_cdn_failed",
         `Bilibili 字幕服务请求失败（HTTP ${subtitleResponse.status}）。`,
@@ -188,13 +416,21 @@ export const bilibiliAdapter: VideoPlatformAdapter = {
     let payload: unknown
     try {
       const text = await subtitleResponse.text()
+      env.checkCurrent?.()
       if (text.length > MAX_BODY_LENGTH) {
         throw new Error("response too large")
       }
       payload = JSON.parse(text)
+      env.checkCurrent?.()
     } catch {
+      env.checkCurrent?.()
+      env.signal?.throwIfAborted()
+      if (cachedResult) return cachedResult
       throw new BilibiliAdapterError("captions_unavailable", "字幕内容为空或格式无效。")
     }
+    assertNotRefused(env, selected.url, subtitleResponse, payload)
+
+    if (cachedResult) return cachedResult
 
     const segments = normalizeSubtitleBody((payload as { body?: unknown } | null)?.body)
     if (segments.length === 0) {
@@ -208,26 +444,27 @@ export const bilibiliAdapter: VideoPlatformAdapter = {
       segments,
       language: normalizeLanguage(selected.language),
       source: selected.source,
+      bilibiliResourceKey,
     }
-  },
+  }),
 
-  async getNativeChapters(env) {
+  getNativeChapters: guardDiscovery(async env => {
     const context = await resolveBilibiliPageContext(env)
     assertCurrentPage(env, context)
     const playerData = await fetchSignedPlayerData(env, context)
     assertCurrentPage(env, context)
     return mapNativeChapters(playerData.view_points)
-  },
+  }),
 
   getCurrentTime(env) {
-    const video = env.document.querySelector("video") as HTMLVideoElement | null
+    const video = currentPlayer(env.document, this.getVideoIdentity(env.location))
     const currentTime = Number(video?.currentTime)
     return Number.isFinite(currentTime) && currentTime >= 0 ? currentTime : 0
   },
 
   seek(env, seconds) {
     if (!Number.isFinite(seconds)) return false
-    const video = env.document.querySelector("video") as HTMLVideoElement | null
+    const video = currentPlayer(env.document, this.getVideoIdentity(env.location))
     if (!video) return false
     try {
       video.currentTime = Math.max(0, seconds)
@@ -279,7 +516,8 @@ async function readPageContext(env: PlatformPageEnvironment): Promise<BilibiliPa
     throw new BilibiliAdapterError("unsupported_bilibili_url", "不支持此 Bilibili 页面。")
   }
 
-  const metadata = await getCachedMetadata(env, identity.videoId)
+  const entry = getCachedMetadata(env, identity.videoId, pageIndex)
+  const metadata = await entry.pending
   const selectedPage = metadata.pages.find((page) => page.page === pageIndex)
 
   let cid = selectedPage?.cid ?? ""
@@ -287,6 +525,7 @@ async function readPageContext(env: PlatformPageEnvironment): Promise<BilibiliPa
     cid = metadata.defaultCid ?? ""
   }
   if (!cid) {
+    entry.missingParts.add(pageIndex)
     throw new BilibiliAdapterError(
       "current_part_cid_missing",
       `无法解析当前视频第 ${pageIndex} P 的 CID。`,
@@ -308,7 +547,8 @@ async function readPageContext(env: PlatformPageEnvironment): Promise<BilibiliPa
 function getCachedMetadata(
   env: PlatformPageEnvironment,
   bvid: string,
-): Promise<BilibiliMetadata> {
+  pageIndex: number,
+): MetadataEntry {
   let metadataByBvid = metadataByDocument.get(env.document)
   if (!metadataByBvid) {
     metadataByBvid = new Map()
@@ -316,14 +556,17 @@ function getCachedMetadata(
   }
 
   const cached = metadataByBvid.get(bvid)
-  if (cached) return cached
+  if (cached && canReuse(cached.pending, env)
+    && (env.passiveObservation || !cached.missingParts.has(pageIndex))) return cached
 
   const pending = fetchMetadata(env, bvid)
-  metadataByBvid.set(bvid, pending)
-  void pending.catch(() => {
-    if (metadataByBvid?.get(bvid) === pending) metadataByBvid.delete(bvid)
+  const entry = { pending, missingParts: new Set<number>() }
+  metadataByBvid.set(bvid, entry)
+  if (env.signal) pendingOwners.set(pending, env.signal)
+  void pending.then(() => pendingOwners.delete(pending), () => {
+    if (metadataByBvid?.get(bvid) === entry) metadataByBvid.delete(bvid)
   })
-  return pending
+  return entry
 }
 
 async function fetchMetadata(env: PlatformPageEnvironment, bvid: string): Promise<BilibiliMetadata> {
@@ -364,6 +607,14 @@ async function fetchMetadata(env: PlatformPageEnvironment, bvid: string): Promis
   }
 }
 
+function rememberSubtitleLogin(env: PlatformPageEnvironment, url: string, retryAfter?: string | null) {
+  return rememberRefusal(env, url, {
+    code: "subtitle_login_required",
+    message: "Bilibili 当前字幕轨需要登录，未请求字幕正文。",
+    retryAt: refusalRetryAt(retryAfter),
+  })
+}
+
 async function fetchSignedPlayerData(
   env: PlatformPageEnvironment,
   context: BilibiliPageContext,
@@ -384,7 +635,7 @@ async function fetchSignedPlayerData(
     { aid: context.metadata.aid, cid: context.cid, bvid: context.identity.videoId },
     keys,
   )
-  const { payload, status, apiCode } = await fetchJsonWithMetadata(
+  const { payload, status, apiCode, retryAfter } = await fetchJsonWithMetadata(
     env,
     url,
     "player_api_failed",
@@ -392,6 +643,9 @@ async function fetchSignedPlayerData(
   )
   const parsed = parsePlayerData(payload)
   validatePlayerIdentity(parsed.identity, context)
+  if (parsed.needLoginSubtitle || hasLoginRequiredSubtitleTrack(parsed.data.subtitle?.subtitles)) {
+    throw rememberSubtitleLogin(env, url, retryAfter)
+  }
   return {
     ...parsed.data,
     identity: parsed.identity,
@@ -402,31 +656,32 @@ async function fetchSignedPlayerData(
 }
 
 async function getWbiKeys(env: PlatformPageEnvironment): Promise<WbiKeys> {
+  env.trackResourceDependency?.(`${API_BASE}/x/web-interface/nav`)
   if (cachedWbiKeys && cachedWbiKeys.expiresAt > Date.now()) return cachedWbiKeys.keys
-  if (pendingWbiKeys) return pendingWbiKeys
-  pendingWbiKeys = (async () => {
+  if (pendingWbiKeys && canReuse(pendingWbiKeys, env)) return pendingWbiKeys
+  const pending = (async () => {
     const navPayload = await fetchWbiNav(env)
+    env.checkCurrent?.()
     const keys = extractWbiKeys(navPayload)
     if (!keys) throw new BilibiliAdapterError("player_api_rejected", "Bilibili WBI 签名信息不可用。")
     cachedWbiKeys = { keys, expiresAt: Date.now() + WBI_KEY_TTL_MS }
     return keys
   })()
+  pendingWbiKeys = pending
+  if (env.signal) pendingOwners.set(pending, env.signal)
   try {
-    return await pendingWbiKeys
+    return await pending
   } finally {
-    pendingWbiKeys = null
+    if (pendingWbiKeys === pending) pendingWbiKeys = null
   }
 }
 
 async function fetchWbiNav(env: PlatformPageEnvironment): Promise<unknown> {
   let response
   try {
-    response = await env.fetch(`${API_BASE}/x/web-interface/nav`, {
-      method: "GET",
-      credentials: "include",
-      cache: "no-store",
-    })
-  } catch {
+    response = await fetchResource(env, `${API_BASE}/x/web-interface/nav`)
+  } catch (error) {
+    if (isBilibiliRefusal(error)) throw error
     throw new BilibiliAdapterError("player_api_failed", "Bilibili WBI 签名信息请求失败。")
   }
   if (!response.ok) {
@@ -443,7 +698,9 @@ async function fetchWbiNav(env: PlatformPageEnvironment): Promise<unknown> {
   }
 
   const code = (payload as { code?: unknown } | null)?.code
-  if (code !== 0 && code !== -101) {
+  const refusal = bilibiliRefusal(response.status, payload, response.headers?.get("retry-after"))
+  if (refusal) throw rememberRefusal(env, API_BASE + "/x/web-interface/nav", refusal)
+  if (code !== 0) {
     throw new BilibiliAdapterError("player_api_rejected", `Bilibili WBI 签名信息被拒绝（错误码 ${String(code)}）。`)
   }
   return payload
@@ -511,28 +768,60 @@ async function fetchModernSubtitleTracks(
   url.searchParams.set("cur_production_type", "0")
   let response
   try {
-    response = await env.fetch(url.toString(), { method: "GET", credentials: "include", cache: "no-store" })
-  } catch {
-    return { tracks: [], httpStatus: null, apiCode: null }
+    response = await fetchResource(env, url.toString())
+  } catch (error) {
+    if (isBilibiliRefusal(error)) throw error
+    throw new BilibiliAdapterError("subtitle_api_failed", "Bilibili 字幕接口请求失败。")
   }
-  if (!response.ok) return { tracks: [], httpStatus: response.status, apiCode: null }
+  if (!response.ok) {
+    throw new BilibiliAdapterError(
+      "subtitle_api_failed",
+      `Bilibili 字幕接口请求失败（HTTP ${response.status}）。`,
+    )
+  }
   try {
     const bytes = response.arrayBuffer
       ? await response.arrayBuffer()
       : new TextEncoder().encode(await response.text()).buffer
-    return {
-      tracks: decodeSubtitleViewTracks(bytes),
-      httpStatus: response.status,
-      apiCode: readApiCode(bytes),
+    const envelope = readModernSubtitleEnvelope(bytes)
+    if (envelope.apiCode !== null && envelope.apiCode !== "0") {
+      const code = envelope.apiCode
+      const refusal = bilibiliRefusal(response.status, {
+        code: envelope.apiCode,
+        message: envelope.message,
+      }, response.headers?.get("retry-after"))
+      if (refusal) throw rememberRefusal(env, url.toString(), refusal)
+      const errorCode = code === "-101"
+        ? "subtitle_login_required"
+        : code === "-403"
+          ? "subtitle_access_denied"
+          : "subtitle_api_rejected"
+      const message = errorCode === "subtitle_login_required"
+        ? "Bilibili 字幕接口要求登录。"
+        : errorCode === "subtitle_access_denied"
+          ? "Bilibili 字幕接口拒绝了访问。"
+          : `Bilibili 字幕接口拒绝了请求（错误码 ${code}）。`
+      throw new BilibiliAdapterError(errorCode, message)
     }
-  } catch {
-    return { tracks: [], httpStatus: response.status, apiCode: null }
+    const refusal = bilibiliRefusal(response.status, envelope, response.headers?.get("retry-after"))
+    if (refusal) throw rememberRefusal(env, url.toString(), refusal)
+    const retryAfter = response.headers?.get("retry-after")
+    if (envelope.needLoginSubtitle) throw rememberSubtitleLogin(env, url.toString(), retryAfter)
+    const discovery = decodeSubtitleViewTracks(bytes)
+    if (discovery.hasLoginRequiredTrack) throw rememberSubtitleLogin(env, url.toString(), retryAfter)
+    return {
+      ...discovery,
+      httpStatus: response.status,
+      apiCode: envelope.apiCode,
+    }
+  } catch (error) {
+    if (error instanceof BilibiliAdapterError) throw error
+    throw new BilibiliAdapterError("subtitle_api_failed", "Bilibili 字幕接口响应无法读取。")
   }
 }
 
-type ModernSubtitleDiscovery = {
-  tracks: SubtitleViewTrack[]
-  httpStatus: number | null
+type ModernSubtitleDiscovery = SubtitleViewDiscovery & {
+  httpStatus: number
   apiCode: string | null
 }
 
@@ -550,11 +839,12 @@ async function fetchJsonWithMetadata(
   url: string,
   fetchErrorCode: "metadata_fetch_failed" | "player_api_failed",
   apiErrorCode: "metadata_api_rejected" | "player_api_rejected",
-): Promise<{ payload: unknown; status: number; apiCode: string | null }> {
+): Promise<{ payload: unknown; status: number; apiCode: string | null; retryAfter?: string | null }> {
   let response
   try {
-    response = await env.fetch(url, { method: "GET", credentials: "include", cache: "no-store" })
-  } catch {
+    response = await fetchResource(env, url)
+  } catch (error) {
+    if (isBilibiliRefusal(error)) throw error
     throw new BilibiliAdapterError(fetchErrorCode, "Bilibili 请求失败，请稍后重试。")
   }
   if (!response.ok) {
@@ -574,30 +864,45 @@ async function fetchJsonWithMetadata(
   const apiCode = typeof code === "string" || (typeof code === "number" && Number.isFinite(code))
     ? String(code)
     : null
+  assertNotRefused(env, url, response, payload)
   if (code !== 0) {
-    if (code === -101 || code === -412 || code === -352) {
-      throw new BilibiliAdapterError(
-        "bilibili_session_restricted",
-        `Bilibili 登录状态或接口访问限制（错误码 ${String(code)}）。`,
-      )
-    }
     throw new BilibiliAdapterError(apiErrorCode, `Bilibili API 拒绝了请求（错误码 ${String(code)}）。`)
   }
-  return { payload, status: response.status, apiCode }
+  return { payload, status: response.status, apiCode, retryAfter: response.headers?.get("retry-after") }
 }
 
-function readApiCode(buffer: ArrayBuffer): string | null {
-  const text = new TextDecoder().decode(buffer).trimStart()
-  if (!text.startsWith("{") && !text.startsWith("[")) return null
-  try {
-    const payload = JSON.parse(text) as { code?: unknown }
-    const code = payload?.code
-    return typeof code === "string" || (typeof code === "number" && Number.isFinite(code))
-      ? String(code)
-      : null
-  } catch {
-    return null
+function readModernSubtitleEnvelope(buffer: ArrayBuffer): {
+  apiCode: string | null
+  needLoginSubtitle: boolean
+  message?: string
+} {
+  const payload = tryParseSubtitleViewJson(new Uint8Array(buffer))
+
+  if (!isRecord(payload)) return { apiCode: null, needLoginSubtitle: false }
+  const rawCode = payload.code
+  if (rawCode !== undefined
+    && rawCode !== null
+    && !(typeof rawCode === "string" || (typeof rawCode === "number" && Number.isFinite(rawCode)))) {
+    throw new BilibiliAdapterError("subtitle_api_rejected", "Bilibili 字幕接口返回了无效状态码。")
   }
+  const apiCode = typeof rawCode === "string" || (typeof rawCode === "number" && Number.isFinite(rawCode))
+    ? String(rawCode)
+    : null
+  const data = isRecord(payload.data) ? payload.data : null
+  const needLoginSubtitle = isLoginRequiredFlag(payload)
+    || (data !== null && isLoginRequiredFlag(data))
+  const message = textValue(payload.message ?? payload.msg)
+  return { apiCode, needLoginSubtitle, ...(message ? { message } : {}) }
+}
+
+function isLoginRequiredFlag(value: Record<string, unknown>): boolean {
+  return value.need_login_subtitle === true || value.needLoginSubtitle === true
+}
+
+function hasLoginRequiredSubtitleTrack(value: unknown): boolean {
+  return Array.isArray(value) && value.some((candidate) =>
+    isRecord(candidate) && isLoginRequiredFlag(candidate),
+  )
 }
 
 function mapSubtitleTracks(value: unknown): SubtitleTrack[] {
@@ -606,16 +911,19 @@ function mapSubtitleTracks(value: unknown): SubtitleTrack[] {
 
   value.forEach((candidate, order) => {
     if (!isRecord(candidate)) return
-    const url = normalizeBilibiliSubtitleUrl(candidate.subtitle_url ?? candidate.subtitleUrl)
-    if (!url) return
+    const resource = classifyBilibiliSubtitleResource(
+      candidate.subtitle_url, candidate.subtitleUrl, candidate.subtitle_url_v2, candidate.subtitleUrlV2,
+    )
+    if (resource.kind === "invalid") return
     const language = textValue(candidate.lan).toLowerCase().replaceAll("_", "-")
     tracks.push({
       id: textValue(candidate.id),
       language,
       label: textValue(candidate.lan_doc ?? candidate.lanDoc),
-      url,
+      url: resource.kind === "direct" ? resource.url : null,
       source: language.startsWith("ai-") ? "auto" : language ? "manual" : "unknown",
       order,
+      ...(isLoginRequiredFlag(candidate) ? { requiresLogin: true } : {}),
     })
   })
 
@@ -673,6 +981,7 @@ function mapNativeChapters(value: unknown): NativeChapter[] {
 }
 
 function assertCurrentPage(env: PlatformPageEnvironment, context: BilibiliPageContext): void {
+  env.checkCurrent?.()
   let currentUrl: URL
   try {
     currentUrl = env.getCurrentUrl?.() ?? env.location

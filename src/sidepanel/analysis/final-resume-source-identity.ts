@@ -1,4 +1,6 @@
 import type { VideoPlatform } from "@/features/platform/types"
+import { isDocumentKey, type DocumentKey } from "@/features/transcript/lib/document"
+import { isLocalSourceId } from "@/lib/persistence/cache-identity"
 
 /**
  * Live source identity as read from the Side Panel runtime at the exact moment
@@ -11,6 +13,7 @@ import type { VideoPlatform } from "@/features/platform/types"
  * video B's readiness and still be handed video A's identity.
  */
 export type FinalResumeLiveSourceIdentity = {
+  localSourceId?: string
   isReady: boolean
   sourceTabId: number | null
   platform: VideoPlatform | null
@@ -22,12 +25,13 @@ export type FinalResumeLiveSourceIdentity = {
 
 /**
  * The frozen source identity of the checkpoint that owns this resume. Only the
- * fields needed to refuse a different tab/video/part are required.
+ * fields needed to refuse a different video or local document are required.
  */
 export type FinalResumeFrozenSource = {
-  sourceTabId: number
-  platform: VideoPlatform
-  videoId: string
+  localSourceId?: string
+  sourceTabId: number | null
+  platform: VideoPlatform | null
+  videoId: string | null
   partId: string | null
   contentKey: string
   title: string
@@ -41,6 +45,7 @@ export type FinalResumeSourceField =
   | "video"
   | "part"
   | "content-key"
+  | "local-source"
 
 /**
  * Carries the failing field but never the video id, part id, content key or
@@ -61,11 +66,20 @@ export class FinalResumeSourceMismatchError extends Error {
  * `sourceVideo`. It is entirely built from the runtime read.
  */
 export type FinalResumeVerifiedSource = {
+  localSourceId?: string
   sourceTabId: number
   platform: VideoPlatform
   videoId: string
   partId: string | null
   contentKey: string
+  title: string
+} | {
+  localSourceId: string
+  sourceTabId: null
+  platform: null
+  videoId: null
+  partId: null
+  contentKey: DocumentKey
   title: string
 }
 
@@ -80,8 +94,8 @@ export type FinalResumeVerifiedSource = {
  * from the live runtime (a rename is allowed), and the checkpoint's own strict
  * context comparison already rejects a title that no longer matches the frozen
  * source. The returned identity still has to be internally consistent, so the
- * title is read from the runtime and only falls back to the frozen value when
- * the runtime currently has none.
+ * title is read from the runtime. Only a video without a live title may fall
+ * back to its frozen value.
  *
  * `durationSec` is intentionally absent: the runtime read has no trustworthy
  * duration at this point (it is only known after the transcript is acquired),
@@ -96,6 +110,23 @@ export function assertLiveSourceMatchesTask(input: {
 
   if (!current.isReady || !current.contentKey) {
     throw new FinalResumeSourceMismatchError("not-ready")
+  }
+  if (isDocumentKey(current.contentKey)) {
+    if (current.contentKey !== frozen.contentKey) throw new FinalResumeSourceMismatchError("content-key")
+    if (current.sourceTabId !== null || frozen.sourceTabId !== null) throw new FinalResumeSourceMismatchError("tab")
+    if (current.platform !== null || frozen.platform !== null) throw new FinalResumeSourceMismatchError("platform")
+    if (current.videoId !== null || frozen.videoId !== null) throw new FinalResumeSourceMismatchError("video")
+    if (current.partId !== null || frozen.partId !== null) throw new FinalResumeSourceMismatchError("part")
+    if (!isLocalSourceId(current.localSourceId) || current.localSourceId !== frozen.localSourceId) {
+      throw new FinalResumeSourceMismatchError("local-source")
+    }
+    if (current.title === null) throw new FinalResumeSourceMismatchError("not-ready")
+    return {
+      localSourceId: current.localSourceId,
+      sourceTabId: null, platform: null, videoId: null, partId: null,
+      contentKey: current.contentKey,
+      title: current.title,
+    }
   }
   if (current.sourceTabId === null || current.sourceTabId !== frozen.sourceTabId) {
     throw new FinalResumeSourceMismatchError("tab")
@@ -112,8 +143,12 @@ export function assertLiveSourceMatchesTask(input: {
   if (current.contentKey !== frozen.contentKey) {
     throw new FinalResumeSourceMismatchError("content-key")
   }
+  if (current.localSourceId !== frozen.localSourceId) {
+    throw new FinalResumeSourceMismatchError("local-source")
+  }
 
   return {
+    ...(current.localSourceId === undefined ? {} : { localSourceId: current.localSourceId }),
     sourceTabId: current.sourceTabId,
     platform: current.platform,
     videoId: current.videoId,

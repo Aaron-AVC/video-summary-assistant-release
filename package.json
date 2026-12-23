@@ -1,7 +1,7 @@
 {
   "name": "video-summary-assistant",
   "displayName": "Video Summary Assistant",
-  "version": "2026.8.22",
+  "version": "2026.12.16",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "Local-first Chromium extension that turns captioned YouTube and Bilibili videos into structured, jumpable summaries using any OpenAI-compatible API.",
@@ -35,7 +35,7 @@
     "build": "plasmo build",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "bun test src"
+    "test": "bun test"
   },
   "dependencies": {
     "@radix-ui/react-collapsible": "^1.1.12",

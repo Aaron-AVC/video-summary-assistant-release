@@ -1,12 +1,13 @@
 import {
   PENDING_HISTORY_OPEN_KEY,
   isPendingHistoryOpenPayload,
+  withHistoryOpenLock,
   type PendingHistoryOpenPayload,
 } from "@/features/history/lib/pending-history-open"
 
 /**
- * The Options History tab publishes a payload under
- * `PENDING_HISTORY_OPEN_KEY` and then asks Chrome to open the side panel.
+ * Options opens the target panel before publishing its request under
+ * `PENDING_HISTORY_OPEN_KEY`. A startup read covers late listener registration.
  * This adapter owns the side-panel half of that handoff: the best-effort
  * initial read, the `chrome.storage.onChanged` subscription, payload
  * validation through the shared helper, and the storage key cleanup.
@@ -16,12 +17,8 @@ import {
  * triggers, and the caller owns everything that happens inside it.
  */
 
-export type PendingHistoryOpenStorageChange = {
-  newValue?: unknown
-}
-
 export type PendingHistoryOpenStorageChanges = {
-  [key: string]: PendingHistoryOpenStorageChange
+  [key: string]: { newValue?: unknown }
 }
 
 export type PendingHistoryOpenStorageChangeListener = (
@@ -31,11 +28,11 @@ export type PendingHistoryOpenStorageChangeListener = (
 
 /**
  * Narrow storage surface so the lifecycle can be tested without Chrome.
- * Implementations must be best-effort: a missing storage area resolves
- * instead of throwing, matching `chrome.storage?.local?.` access.
+ * A failed remove must reject: it is the claim, not best-effort cleanup.
  */
 export type PendingHistoryOpenStorage = {
-  get: (key: string) => Promise<PendingHistoryOpenStorageChanges | undefined>
+  exclusive: typeof withHistoryOpenLock
+  get: (key: string) => Promise<Record<string, unknown> | undefined>
   remove: (key: string) => Promise<void>
   addChangeListener: (listener: PendingHistoryOpenStorageChangeListener) => void
   removeChangeListener: (listener: PendingHistoryOpenStorageChangeListener) => void
@@ -43,6 +40,8 @@ export type PendingHistoryOpenStorage = {
 
 export type PendingHistoryOpenAdapterOptions = {
   onOpen: (payload: PendingHistoryOpenPayload) => Promise<void> | void
+  getWindowId?: () => Promise<number | undefined>
+  onError?: (error: unknown) => void
   storage?: PendingHistoryOpenStorage
 }
 
@@ -51,23 +50,19 @@ export type PendingHistoryOpenAdapter = {
   stop: () => void
 }
 
-/**
- * Wraps the real extension storage. Every access mirrors the optional
- * chaining the side panel used before extraction, so an absent
- * `chrome.storage` degrades to a no-op instead of throwing.
- */
 export function createChromePendingHistoryOpenStorage(
   source: typeof globalThis.chrome | undefined = globalThis.chrome,
 ): PendingHistoryOpenStorage {
   return {
+    exclusive: withHistoryOpenLock,
     async get(key) {
       const local = source?.storage?.local
       if (!local?.get) return undefined
-      return (await local.get(key)) as PendingHistoryOpenStorageChanges | undefined
+      return local.get(key)
     },
     async remove(key) {
       const local = source?.storage?.local
-      if (!local?.remove) return
+      if (!local?.remove) throw new Error("History request storage unavailable")
       await local.remove(key)
     },
     addChangeListener(listener) {
@@ -81,10 +76,13 @@ export function createChromePendingHistoryOpenStorage(
 
 export function createPendingHistoryOpenAdapter({
   onOpen,
+  getWindowId = async () => (await chrome.windows.getCurrent()).id,
+  onError,
   storage = createChromePendingHistoryOpenStorage(),
 }: PendingHistoryOpenAdapterOptions): PendingHistoryOpenAdapter {
   let active = false
   let stopped = false
+  let keyRevision = 0
   let registeredListener: PendingHistoryOpenStorageChangeListener | null = null
 
   /**
@@ -94,22 +92,34 @@ export function createPendingHistoryOpenAdapter({
   const consumePayload = async (rawValue: unknown) => {
     if (!active || !isPendingHistoryOpenPayload(rawValue)) return
     try {
-      await onOpen(rawValue)
-    } finally {
-      // Cleanup is unconditional: a failed open must still clear the key so
-      // the same payload does not replay on the next mount.
-      try {
-        await storage.remove(PENDING_HISTORY_OPEN_KEY)
-      } catch {
-        // Storage may not be writable in some sandboxes; ignore.
+      if (rawValue.targetWindowId !== undefined) {
+        const id = await getWindowId()
+        if (id == null) throw new Error("Missing side panel window")
+        if (id !== rawValue.targetWindowId) return
       }
+      const claimed = await storage.exclusive(async () => {
+        const current = (await storage.get(PENDING_HISTORY_OPEN_KEY))?.[PENDING_HISTORY_OPEN_KEY]
+        if (!active || !isPendingHistoryOpenPayload(current) ||
+          current.requestId !== rawValue.requestId || current.targetWindowId !== rawValue.targetWindowId ||
+          current.requestedAt !== rawValue.requestedAt || current.videoId !== rawValue.videoId ||
+          current.contentKey !== rawValue.contentKey || current.analysisRunId !== rawValue.analysisRunId ||
+          current.localSourceId !== rawValue.localSourceId) return false
+        await storage.remove(PENDING_HISTORY_OPEN_KEY)
+        return true
+      })
+      if (claimed && active) await onOpen(rawValue)
+    } catch (error) {
+      if (active) onError?.(error)
     }
   }
 
   const handleChange: PendingHistoryOpenStorageChangeListener = (changes, areaName) => {
     if (areaName !== "local") return
     const change = changes[PENDING_HISTORY_OPEN_KEY]
-    if (change) void consumePayload(change.newValue)
+    if (change) {
+      keyRevision++
+      void consumePayload(change.newValue)
+    }
   }
 
   const start = () => {
@@ -121,11 +131,10 @@ export function createPendingHistoryOpenAdapter({
     void (async () => {
       try {
         const stored = await storage.get(PENDING_HISTORY_OPEN_KEY)
-        // `consumePayload` re-checks activity, so a read that resolves after
-        // `stop()` neither opens nor clears the pending payload.
-        await consumePayload(stored?.[PENDING_HISTORY_OPEN_KEY])
-      } catch {
-        // chrome.storage unavailable; nothing to drain.
+        // A change (including removal) supersedes the startup read.
+        if (keyRevision === 0) await consumePayload(stored?.[PENDING_HISTORY_OPEN_KEY])
+      } catch (error) {
+        if (active) onError?.(error)
       }
     })()
   }

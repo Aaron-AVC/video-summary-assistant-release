@@ -1,3 +1,4 @@
+import { PENDING_HISTORY_OPEN_KEY } from "@/features/history/lib/pending-history-open"
 import { DatabaseZap, Download, Loader2, ShieldCheck, Trash2 } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 
@@ -90,7 +91,10 @@ const dataManagementDependencies: DataManagementDependencies = {
   exportLocalData: () => historyRepository.exportLocalData(),
   getTranscriptLogs,
   clearSettings: () => settingsStorage.clearSettings(),
-  clearLocalData: () => historyRepository.clearAll(),
+  clearLocalData: async () => {
+    await historyRepository.clearAll()
+    await globalThis.chrome?.storage?.local?.remove?.(PENDING_HISTORY_OPEN_KEY)
+  },
   clearTranscriptLogs,
   clearQaData: () => historyRepository.clearQaData(),
   clearTranscriptCache: () => historyRepository.clearTranscriptCache(),

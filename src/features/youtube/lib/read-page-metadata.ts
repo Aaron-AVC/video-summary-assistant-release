@@ -52,7 +52,9 @@ type InitialDataShape = {
   }>
 }
 
-export function readPageMetadata(pageUrl: string, html: string): TranscriptPageMetadata {
+type YouTubePageMetadata = TranscriptPageMetadata & { captionIdentityConflict?: true }
+
+export function readPageMetadata(pageUrl: string, html: string): YouTubePageMetadata {
   const playerResponse = extractPlayerResponse(html)
   const initialData = extractInitialData(html)
   const urlVideoId = extractVideoId(pageUrl)
@@ -60,10 +62,19 @@ export function readPageMetadata(pageUrl: string, html: string): TranscriptPageM
   const videoId = urlVideoId ?? playerVideoId ?? fail("Unable to resolve a canonical YouTube video ID.")
   const playerMetadataMatchesVideo = playerVideoId === videoId
   const title = playerResponse.videoDetails?.title ?? extractTitleFromHtml(html)
-  const tracks = playerMetadataMatchesVideo
+  const candidates = playerMetadataMatchesVideo
     ? mapCaptionTracks(playerResponse.captions?.playerCaptionsTracklistRenderer?.captionTracks)
     : []
-  const transcriptPanel = playerMetadataMatchesVideo
+  const tracks = candidates.filter(track => {
+    try {
+      // Legacy tracks may omit v. Every explicit value must agree, including duplicates.
+      return new URL(track.baseUrl).searchParams.getAll("v").every(id => id === videoId)
+    } catch {
+      return false
+    }
+  })
+  const captionIdentityConflict = candidates.length > 0 && tracks.length === 0
+  const transcriptPanel = playerMetadataMatchesVideo && !captionIdentityConflict
     ? extractTranscriptPanelBootstrap(html, playerResponse, initialData)
     : null
 
@@ -71,6 +82,7 @@ export function readPageMetadata(pageUrl: string, html: string): TranscriptPageM
     videoId,
     title,
     tracks,
+    ...(captionIdentityConflict ? { captionIdentityConflict: true } : {}),
     captionsAvailable: tracks.length > 0,
     transcriptPanel,
   }

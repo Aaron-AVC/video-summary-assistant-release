@@ -6,10 +6,11 @@ export type AskTaskSnapshot = {
   analysisRunId: string
   transcriptFingerprint: string
   threadId: string
-  platform: "youtube" | "bilibili"
-  videoId: string
+  localSourceId?: string
+  platform: "youtube" | "bilibili" | null
+  videoId: string | null
   partId: string | null
-  videoTitle: string
+  videoTitle: string | null
   question: string
   providerProfileId: string
   providerBaseUrl: string

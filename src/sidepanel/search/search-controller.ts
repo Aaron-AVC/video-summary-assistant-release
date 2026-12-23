@@ -1,5 +1,6 @@
 import type { VideoAnalysis } from "@/features/analysis/lib/analysis-schema"
 import type { TranscriptSegment, VideoIdentity } from "@/features/platform/types"
+import { isDocumentKey } from "@/features/transcript/lib/document"
 import type {
   AnalysisRunEntity,
   KnowledgeItemEntity,
@@ -158,6 +159,7 @@ function analysisFields(
   }
 
   for (const segment of segments) {
+    if (segment.videoId === null || isDocumentKey(segment.contentKey)) continue
     fields.push({ text: segment.title, weight: BODY_WEIGHT })
     fields.push({ text: segment.summary, weight: BODY_WEIGHT })
     if (segment.detail) fields.push({ text: segment.detail, weight: DETAIL_WEIGHT })
@@ -190,6 +192,7 @@ function buildHistoricalResults(
   const results: Array<{ result: SearchResult; score: number }> = []
 
   for (const run of candidates.analysisRuns) {
+    if (run.videoId === null || isDocumentKey(run.contentKey)) continue
     const segments = candidates.segmentsByRunId.get(run.id) ?? []
     const record = resolveVideoRecord(candidates.videoRecords, run)
     const contentKey = record?.contentKey ?? run.contentKey ?? null
@@ -294,6 +297,7 @@ function buildQaResults(
   )
 
   for (const thread of candidates.qaThreads) {
+    if (thread.videoId === null || thread.platform === null || isDocumentKey(thread.contentKey)) continue
     // A thread is only openable when its completed run still exists AND that
     // run belongs to the same canonical content as the thread itself. A run
     // from another video must never unlock this conversation.
@@ -366,7 +370,8 @@ function buildCurrentRuntimeResults(
     }
   }
 
-  const transcriptFields: WeightedSearchField[] = runtime.transcript.cues.map((cue) => ({
+  const cues = runtime.transcript.contentKey === runtime.identity.contentKey ? runtime.transcript.cues : []
+  const transcriptFields: WeightedSearchField[] = cues.map((cue) => ({
     text: cue.text,
     weight: BODY_WEIGHT,
   }))
@@ -380,7 +385,7 @@ function buildCurrentRuntimeResults(
   // only exists inside the transcript belongs to Transcript at the exact cue.
   const surface: "overview" | "transcript" = analysisScore >= 0 ? "overview" : "transcript"
   const matchingCue = surface === "transcript"
-    ? runtime.transcript.cues.find((cue) => matchesSearchTokens(cue.text, tokens)) ?? null
+    ? cues.find((cue) => matchesSearchTokens(cue.text, tokens)) ?? null
     : null
   const fields = surface === "overview" ? analysisFields : transcriptFields
   const { identity } = runtime
@@ -479,14 +484,15 @@ export function createSearchController(
 
     if (!isCurrent(requestGeneration)) return
 
+    const runtime = isDocumentKey(request.runtime?.identity.contentKey) ? null : request.runtime
     const combined = dedupeCurrentAnalysis(
       [
         ...buildHistoricalResults(candidates, tokens),
         ...buildKnowledgeResults(candidates.knowledgeItems, tokens),
         ...buildQaResults(candidates, tokens),
-        ...(request.runtime ? buildCurrentRuntimeResults(request.runtime, tokens) : []),
+        ...(runtime ? buildCurrentRuntimeResults(runtime, tokens) : []),
       ],
-      request.runtime,
+      runtime,
     )
 
     const results = rank(combined)

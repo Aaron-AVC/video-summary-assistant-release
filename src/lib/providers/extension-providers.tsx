@@ -12,7 +12,7 @@ import {
 import type { ActiveVideoContext, VideoIdentity } from "@/features/platform/types"
 import { createUnsupportedVideoContext } from "@/lib/runtime/current-video"
 import {
-  ACTIVE_VIDEO_CONTEXT_CHANGED,
+  type VideoTarget,
   ANALYZE_VIDEO,
   GET_ACTIVE_VIDEO_CONTEXT,
   JUMP_TO_TIMESTAMP,
@@ -84,13 +84,18 @@ type RuntimeBridgeContextValue = {
   status: RuntimeStatus
   videoContext: ActiveVideoContext
   activeTabId: number | null
+  target: VideoTarget | null
+  verifyTarget: (target: VideoTarget) => Promise<boolean>
+  ownsTarget: (target: VideoTarget) => boolean
   lastError: string | null
   refreshCurrentVideo: () => Promise<void>
+  pauseVideo: (paused: boolean) => void
   openSidepanel: () => Promise<void>
   requestAnalysis: () => Promise<void>
   jumpToTimestamp: (
     identity: VideoIdentity,
     timestampSeconds: number,
+    openVideo?: boolean,
   ) => Promise<JumpToTimestampResult>
 }
 
@@ -102,115 +107,168 @@ export function ExtensionProviders({ surface, children }: ExtensionProvidersProp
   const value = useMemo(() => SURFACE_CONFIG[surface], [surface])
   const [status, setStatus] = useState<RuntimeStatus>(surface === "options" ? "idle" : "loading")
   const [videoContext, setVideoContext] = useState<ActiveVideoContext>(EMPTY_CONTEXT)
-  const [activeTabId, setActiveTabId] = useState<number | null>(null)
-  const videoContextGenerationRef = useRef(0)
+  const [target, setTarget] = useState<VideoTarget | null>(null)
   const [lastError, setLastError] = useState<string | null>(null)
+  const current = useRef<VideoTarget | null>(null)
+  const windowId = useRef<number>()
+  const sequence = useRef(0)
+  const paused = useRef(false)
+  const invalidate = useCallback(() => {
+    sequence.current++
+    current.current = null
+    setTarget(null)
+    setVideoContext(EMPTY_CONTEXT)
+  }, [])
+  const pauseVideo = useCallback((next: boolean) => {
+    if (paused.current === next) return
+    paused.current = next
+    invalidate()
+    setStatus("idle")
+  }, [invalidate])
 
-  const handleResponse = useCallback((response: RuntimeResponseMessage | RuntimeMessageParseError) => {
-    if (response.ok === false) {
-      setStatus("error")
-      setLastError(response.error)
-      return response
+  // Only the surface knows its owning window. A worker's currentWindow can be
+  // an entirely different window, including when the surface is reloaded.
+  const capture = useCallback(async (generation: number): Promise<VideoTarget> => {
+    const id = (await chrome.windows.getCurrent()).id
+    if (id == null || !Number.isSafeInteger(id) || id < 0 || (windowId.current != null && windowId.current !== id)) {
+      throw new Error("Cannot identify the source window.")
     }
+    windowId.current = id
+    const [tab] = await chrome.tabs.query({ active: true, windowId: id })
+    if (!tab?.active || tab.windowId !== id || tab.id == null || tab.pendingUrl || !tab.url) {
+      throw new Error("No stable active tab in this window.")
+    }
+    return { windowId: id, tabId: tab.id, pageUrl: tab.url, generation }
+  }, [])
+  const matches = useCallback(async (expected: VideoTarget) => {
+    try {
+      const live = await capture(expected.generation)
+      return expected.windowId === live.windowId && expected.tabId === live.tabId && expected.pageUrl === live.pageUrl
+    } catch { return false }
+  }, [capture])
+  const ownsTarget = useCallback((expected: VideoTarget) => current.current === expected && !paused.current, [])
+  const verifyTarget = useCallback(async (expected: VideoTarget) =>
+    ownsTarget(expected) && await matches(expected) && ownsTarget(expected), [matches, ownsTarget])
 
-    setLastError(null)
-    setActiveTabId(response.tabId)
-    if (response.type === GET_ACTIVE_VIDEO_CONTEXT || response.type === ANALYZE_VIDEO) {
+  const readContext = useCallback(async (type: typeof GET_ACTIVE_VIDEO_CONTEXT | typeof ANALYZE_VIDEO) => {
+    if (paused.current) return
+    const generation = ++sequence.current
+    setStatus("loading")
+    try {
+      const source = await capture(generation)
+      if (generation !== sequence.current) return
+      const response = await sendRuntimeMessage({ channel: RUNTIME_MESSAGE_NAMESPACE, type, ...source })
+      if (response.ok === false) throw new Error(response.error)
+      if ((response.type !== GET_ACTIVE_VIDEO_CONTEXT && response.type !== ANALYZE_VIDEO)
+        || response.tabId !== source.tabId || response.context.url !== source.pageUrl || !await matches(source)) {
+        throw new Error("The source tab changed.")
+      }
+      if (generation !== sequence.current) return
+      const previous = current.current
+      if (!previous || previous.tabId !== source.tabId || previous.pageUrl !== source.pageUrl) {
+        current.current = source
+        setTarget(source)
+      }
       setVideoContext(response.context)
       setStatus("ready")
+      setLastError(null)
+    } catch (error) {
+      if (generation !== sequence.current) return
+      invalidate()
+      setStatus("error")
+      setLastError(error instanceof Error ? error.message : "Video context unavailable.")
     }
-    return response
-  }, [])
-
-  const refreshCurrentVideo = useCallback(async () => {
-    const generation = ++videoContextGenerationRef.current
-    setStatus("loading")
-    const response = await sendRuntimeMessage({
-      channel: RUNTIME_MESSAGE_NAMESPACE,
-      type: GET_ACTIVE_VIDEO_CONTEXT,
-    })
-    if (generation === videoContextGenerationRef.current) handleResponse(response)
-  }, [handleResponse])
-
+  }, [capture, invalidate, matches])
+  const refreshCurrentVideo = useCallback(() => readContext(GET_ACTIVE_VIDEO_CONTEXT), [readContext])
+  const requestAnalysis = useCallback(() => readContext(ANALYZE_VIDEO), [readContext])
   const openSidepanel = useCallback(async () => {
-    handleResponse(await sendRuntimeMessage({
-      channel: RUNTIME_MESSAGE_NAMESPACE,
-      type: OPEN_SIDEPANEL,
-    }))
-  }, [handleResponse])
-
-  const requestAnalysis = useCallback(async () => {
-    handleResponse(await sendRuntimeMessage({
-      channel: RUNTIME_MESSAGE_NAMESPACE,
-      type: ANALYZE_VIDEO,
-    }))
-  }, [handleResponse])
-
+    if (!target || !await verifyTarget(target)) return
+    const response = await sendRuntimeMessage({ channel: RUNTIME_MESSAGE_NAMESPACE, type: OPEN_SIDEPANEL, ...target })
+    if (response.ok === false) setLastError(response.error)
+  }, [target, verifyTarget])
   const jumpToTimestamp = useCallback(async (
-    identity: VideoIdentity,
-    timestampSeconds: number,
+    identity: VideoIdentity, timestampSeconds: number, openVideo = false,
   ): Promise<JumpToTimestampResult> => {
+    const generation = sequence.current
+    const source: VideoTarget | null = target ?? (openVideo ? await capture(generation).catch(() => null) : null)
+    if (!source || (target && !await verifyTarget(target)) || generation !== sequence.current
+      || (!openVideo && identity.contentKey !== videoContext.contentKey)) {
+      return { ok: false, error: "The source tab changed." }
+    }
     const response = await sendRuntimeMessage({
-      channel: RUNTIME_MESSAGE_NAMESPACE,
-      type: JUMP_TO_TIMESTAMP,
-      identity,
-      timestampSeconds,
+      channel: RUNTIME_MESSAGE_NAMESPACE, type: JUMP_TO_TIMESTAMP, ...source, identity, timestampSeconds, openVideo,
     })
-    handleResponse(response)
     return deriveJumpToTimestampResult(response)
-  }, [handleResponse])
-
-  useEffect(() => {
-    if (surface !== "options") void refreshCurrentVideo()
-  }, [refreshCurrentVideo, surface])
+  }, [target, verifyTarget, videoContext.contentKey, capture])
 
   useEffect(() => {
     if (surface === "options") return
-
-    const applyContext = (tabId: number, context: ActiveVideoContext) => {
-      videoContextGenerationRef.current += 1
-      setVideoContext(context)
-      setActiveTabId(tabId)
-      setStatus("ready")
-      setLastError(null)
+    const reset = () => {
+      if (paused.current) return
+      invalidate()
+      void refreshCurrentVideo()
     }
-    const refreshIfActive = async (tabId?: number) => {
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true })
-      if (tabId === undefined || activeTab?.id === tabId) await refreshCurrentVideo()
+    const activated = (info: { windowId: number }) => {
+      if (info.windowId === windowId.current || windowId.current == null) reset()
     }
-    const handleRuntimeMessage = (message: unknown) => {
-      if (!isActiveVideoContextChangedMessage(message)) return
-      void chrome.tabs.query({ active: true, currentWindow: true }).then(([activeTab]) => {
-        if (activeTab?.id === message.tabId) applyContext(message.tabId, message.context)
+    const updated = (_id: number, change: { url?: string, status?: string }, tab: chrome.tabs.Tab) => {
+      if (paused.current || !tab?.active || tab.windowId !== windowId.current) return
+      if (change.status === "loading" || change.url) invalidate()
+      if (change.status === "complete" || change.url) void refreshCurrentVideo()
+    }
+    const focused = (focusedWindowId: number) => {
+      if (paused.current || focusedWindowId === chrome.windows.WINDOW_ID_NONE) return
+      void chrome.windows.getCurrent().then((window) => {
+        // Resolve the side panel's owning window at delivery time. A cached
+        // target can outlive a failed background-window navigation read.
+        if (!paused.current && window.id === focusedWindowId) void refreshCurrentVideo()
+      }).catch(() => undefined)
+    }
+    const removed = (id: number) => { if (current.current?.tabId === id) reset() }
+    const attached = (_: number, info: { newWindowId: number }) => {
+      if (info.newWindowId === windowId.current && !current.current) reset()
+    }
+    const pushed = (message: unknown) => {
+      const source = current.current
+      if (!source || !isActiveVideoContextChangedMessage(message) || source.tabId !== message.tabId
+        || source.pageUrl !== message.context.url) return
+      const generation = sequence.current
+      void verifyTarget(source).then(valid => {
+        if (valid && generation === sequence.current) setVideoContext(message.context)
       })
     }
-    const handleTabActivated = (activeInfo: { tabId: number }) => {
-      void refreshIfActive(activeInfo.tabId)
-    }
-    const handleTabUpdated = (tabId: number, changeInfo: { status?: string; url?: string }) => {
-      if (changeInfo.status === "complete" || changeInfo.url) void refreshIfActive(tabId)
-    }
-
-    chrome.runtime.onMessage.addListener(handleRuntimeMessage)
-    chrome.tabs.onActivated.addListener(handleTabActivated)
-    chrome.tabs.onUpdated.addListener(handleTabUpdated)
+    chrome.runtime.onMessage.addListener(pushed)
+    chrome.windows.onFocusChanged.addListener(focused)
+    chrome.tabs.onActivated.addListener(activated)
+    chrome.tabs.onUpdated.addListener(updated)
+    chrome.tabs.onRemoved.addListener(removed)
+    chrome.tabs.onDetached?.addListener(removed)
+    chrome.tabs.onAttached?.addListener(attached)
+    void refreshCurrentVideo()
     return () => {
-      chrome.runtime.onMessage.removeListener(handleRuntimeMessage)
-      chrome.tabs.onActivated.removeListener(handleTabActivated)
-      chrome.tabs.onUpdated.removeListener(handleTabUpdated)
+      sequence.current++
+      chrome.runtime.onMessage.removeListener(pushed)
+      chrome.windows.onFocusChanged.removeListener(focused)
+      chrome.tabs.onActivated.removeListener(activated)
+      chrome.tabs.onUpdated.removeListener(updated)
+      chrome.tabs.onRemoved.removeListener(removed)
+      chrome.tabs.onDetached?.removeListener(removed)
+      chrome.tabs.onAttached?.removeListener(attached)
     }
-  }, [refreshCurrentVideo, surface])
+  }, [invalidate, refreshCurrentVideo, surface, verifyTarget])
 
   const runtimeValue = useMemo<RuntimeBridgeContextValue>(() => ({
     status,
     videoContext,
-    activeTabId,
+    activeTabId: target?.tabId ?? null,
+    target, verifyTarget, ownsTarget,
     lastError,
     refreshCurrentVideo,
+    pauseVideo,
     openSidepanel,
     requestAnalysis,
     jumpToTimestamp,
-  }), [activeTabId, jumpToTimestamp, lastError, openSidepanel, refreshCurrentVideo, requestAnalysis, status, videoContext])
+  }), [target, verifyTarget, ownsTarget, jumpToTimestamp, lastError, openSidepanel, pauseVideo, refreshCurrentVideo, requestAnalysis, status, videoContext])
 
   return (
     <ThemeProvider>

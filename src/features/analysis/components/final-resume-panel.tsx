@@ -2,7 +2,7 @@ import { AlertTriangle, Loader2, RotateCcw, Sparkles } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent } from "@/components/ui/card"
+import type { FinalResumeChoice } from "@/features/analysis/lib/final-resume-coordinator"
 import type { FinalResumeView } from "@/sidepanel/analysis/final-resume-availability"
 import { translate } from "@/lib/i18n/i18n"
 import type { TranslationKey } from "@/lib/i18n/en"
@@ -24,9 +24,10 @@ type FinalResumePanelProps = {
   /** The status carried by the original Final failure, shown as a sanitized HTTP code. */
   errorMessage: string | null
   videoTitle: string | null
-  onResume: () => void
+  onResume: (choice?: FinalResumeChoice) => void
   onRegenerate: () => void
   onCancel: () => void
+  analysisTaskActive?: boolean
   /** Test-only override; production always reads the active i18n locale. */
   translate?: FinalResumeTranslate
 }
@@ -46,91 +47,101 @@ export function FinalResumePanel({
   onResume,
   onRegenerate,
   onCancel,
+  analysisTaskActive = false,
   translate,
 }: FinalResumePanelProps) {
   const i18n = useI18n()
   const t: FinalResumeTranslate = translate ?? i18n.t
-  const isResuming = view.phaseLabel === "resuming"
+  const isChecking = view.phaseLabel === "checking"
+  const isResuming = view.phaseLabel === "resuming" || isChecking
+  const progressLabel = isChecking ? t("finalResume.checking") : t("finalResume.resuming")
   const isSaving = view.phaseLabel === "saving"
   const busy = isResuming || isSaving
 
   if (view.visible) {
     return (
-      <Card
-        className="border-amber-500/40 bg-amber-500/10"
+      <section
+        className="min-w-0 rounded-lg border border-warning/40 bg-warning/5 p-3"
         data-testid="final-resume-panel"
         data-resume-phase={view.phaseLabel}>
-        <CardContent className="flex flex-col gap-3 p-3">
+        <div className="flex flex-col gap-2.5">
           <div className="flex min-w-0 items-start gap-2">
-            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-warning" aria-hidden />
             <div className="min-w-0 flex-1 text-xs">
-              <div className="font-medium [overflow-wrap:anywhere]">
+              <div className="font-semibold text-foreground [overflow-wrap:anywhere]">
                 {t("finalResume.title")}
                 {view.status?.status ? ` · HTTP ${view.status.status}` : ""}
               </div>
-              <div className="text-muted-foreground [overflow-wrap:anywhere]">
+              <div className="mt-0.5 leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                 {isSaving
                   ? t("finalResume.saving")
                   : isResuming
-                    ? t("finalResume.resuming")
-                    : t("finalResume.description")}
+                    ? progressLabel
+                    : t(view.regeneration ? "finalResume.newCost" : "finalResume.description")}
               </div>
               {!busy ? (
                 <>
-                  <div className="mt-1 text-muted-foreground [overflow-wrap:anywhere]">
-                    {t("finalResume.cost")}
+                  <div className="mt-1 leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                    {t(view.regeneration ? "finalResume.existingCost" : "finalResume.cost")}
                   </div>
-                  <div className="mt-1 text-muted-foreground [overflow-wrap:anywhere]">
+                  <div className="mt-0.5 leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                     {t("finalResume.remaining", { minutes: view.remainingMinutes })}
                   </div>
                 </>
               ) : null}
               {errorMessage ? (
-                <div className="mt-1 text-muted-foreground [overflow-wrap:anywhere]">{errorMessage}</div>
+                <div className="mt-1.5 rounded bg-secondary px-2 py-1 text-foreground/90 [overflow-wrap:anywhere]">{errorMessage}</div>
               ) : null}
             </div>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-col gap-2 min-[420px]:flex-row min-[420px]:flex-wrap">
             {isSaving ? (
-              <Button variant="secondary" className="min-w-0 flex-1 gap-2" disabled>
-                <Loader2 data-icon="inline-start" className="animate-spin" />
+              <Button variant="secondary" size="sm" className="min-w-0 flex-1 gap-1.5" disabled>
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden />
                 {t("finalResume.saving")}
               </Button>
             ) : isResuming ? (
               <>
-                <Button variant="secondary" className="min-w-0 flex-1 gap-2" disabled>
-                  <Loader2 data-icon="inline-start" className="animate-spin" />
-                  {t("finalResume.resuming")}
+                <Button variant="secondary" size="sm" className="min-w-0 flex-1 gap-1.5" disabled>
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden />
+                  {progressLabel}
                 </Button>
-                <Button variant="destructive" className="gap-2" onClick={onCancel}>
+                <Button variant="destructive" size="sm" className="gap-1.5" onClick={onCancel}>
                   {t("common.cancel")}
                 </Button>
               </>
             ) : (
               <>
                 <Button
-                  className="min-w-0 flex-1 gap-2"
+                  size="sm"
+                  className="h-auto min-h-8 min-w-0 flex-1 whitespace-normal py-1.5 gap-1.5"
                   disabled={!view.canStart}
-                  onClick={onResume}
+                  onClick={() => onResume(view.regeneration ? "continue-new" : undefined)}
                   data-testid="final-resume-continue">
-                  <Sparkles data-icon="inline-start" />
-                  {t("finalResume.cta")}
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                  <span>{t(view.regeneration ? "finalResume.continueNew" : "finalResume.cta")}</span>
                 </Button>
                 <Button
                   variant="outline"
-                  className="gap-2"
-                  onClick={onRegenerate}
-                  data-testid="final-resume-regenerate">
-                  <RotateCcw data-icon="inline-start" />
-                  {t("finalResume.regenerate")}
+                  size="sm"
+                  className="h-auto min-h-8 whitespace-normal py-1.5 gap-1.5"
+                  disabled={!view.canStart}
+                  onClick={view.regeneration ? () => onResume("use-existing") : onRegenerate}
+                  data-testid={view.regeneration ? "final-resume-use-existing" : "final-resume-regenerate"}>
+                  {!view.regeneration && <RotateCcw className="h-3.5 w-3.5 shrink-0" aria-hidden />}
+                  <span>{t(view.regeneration ? "finalResume.useExisting" : "finalResume.regenerate")}</span>
                 </Button>
               </>
             )}
           </div>
-        </CardContent>
-      </Card>
+        </div>
+      </section>
     )
   }
+
+  // `not-available` can be the checkpoint candidate state while the Final task
+  // is still running. Do not show an invalidation alert until that task releases.
+  if (analysisTaskActive && view.reason === "not-available") return null
 
   // A checkpoint that can no longer be resumed must still offer a fresh run and
   // explain why the cheaper continuation is gone.
@@ -152,31 +163,32 @@ export function FinalResumePanel({
   if (!errorMessage && view.reason === "no-checkpoint") return null
 
   return (
-    <Card
-      className="border-border/70 bg-card/95"
+    <section
+      className="min-w-0 rounded-lg border border-border bg-card p-3"
       data-testid="final-resume-unavailable"
       data-resume-reason={view.reason ?? "unknown"}>
-      <CardContent className="flex flex-col gap-3 p-3">
-        <Alert variant="destructive">
+      <div className="flex flex-col gap-2.5">
+        <Alert variant="destructive" className="py-2.5">
           <AlertTriangle className="h-4 w-4" />
-          <AlertTitle>
+          <AlertTitle className="text-xs font-semibold">
             {t("finalResume.title")}
             {view.status?.status ? ` · HTTP ${view.status.status}` : ""}
           </AlertTitle>
-          <AlertDescription className="[overflow-wrap:anywhere]">
+          <AlertDescription className="text-xs [overflow-wrap:anywhere]">
             {errorMessage ?? t(reasonKey)}
           </AlertDescription>
         </Alert>
-        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{t(reasonKey)}</p>
+        <p className="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{t(reasonKey)}</p>
         <Button
           variant="outline"
-          className="gap-2"
+          size="sm"
+          className="gap-1.5"
           onClick={onRegenerate}
           data-testid="final-resume-regenerate-unavailable">
-          <RotateCcw data-icon="inline-start" />
+          <RotateCcw className="h-3.5 w-3.5" aria-hidden />
           {videoTitle ? t("finalResume.regenerate") : t("overview.generate")}
         </Button>
-      </CardContent>
-    </Card>
+      </div>
+    </section>
   )
 }

@@ -1,3 +1,4 @@
+import { AiConsentRequiredError, createAiConsentGuard } from "@/features/ai-consent/lib/ai-consent"
 import {
   hasProviderHostPermission
 } from "@/features/settings/lib/provider-permissions"
@@ -36,6 +37,8 @@ type OpenAICompatibleClientOptions = {
    */
   setTimeoutImpl?: (callback: () => void, timeoutMs: number) => unknown
   clearTimeoutImpl?: (handle: unknown) => void
+  /** Consent revision captured when the user initiated this action. */
+  consentRevision?: string
 }
 
 type ChatCompletionOptions = {
@@ -69,6 +72,10 @@ export type ProviderModelsResult = {
 export const DEFAULT_PROVIDER_CONTROL_TIMEOUT_MS = 30_000
 export const DEFAULT_PROVIDER_GENERATION_TIMEOUT_MS = DEFAULT_PROVIDER_GENERATION_TIMEOUT_SEC * 1000
 const MANUAL_MODEL_FALLBACK_MESSAGE = "Model list unavailable — enter a model ID manually."
+// A WeakSet lets the injected-client adapter distinguish our consent-bound
+// client from an arbitrary test or internal implementation without exposing a
+// forgeable marker on the public client object.
+const consentBoundClients = new WeakSet<object>()
 
 type OpenAICompatibleResponse = {
   error?: {
@@ -183,61 +190,63 @@ export async function fetchProviderModels(
   input: ProviderModelDiscoveryInput,
   options: OpenAICompatibleClientOptions = {},
 ): Promise<ProviderModelsResult> {
-  const provider = parseProviderModelDiscoveryInput(input)
-  const fetchImpl = options.fetchImpl ?? fetch
-  const timeoutMs = options.timeoutMs ?? DEFAULT_PROVIDER_CONTROL_TIMEOUT_MS
-  const request = createRequestSignal(undefined, timeoutMs, options)
-  try {
-    await assertProviderHostPermission(provider.baseUrl)
-    const start = (apiKey: string) => fetchImpl(buildProviderEndpoint(provider.baseUrl, "models"), {
-      method: "GET",
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: request.signal,
-    })
-    const response = options.credentialRequestGuard
-      ? await options.credentialRequestGuard(start)
-      : await start(provider.apiKey)
-    let payload: unknown = null
+  return createAiConsentGuard(options.consentRevision).run(async (authorization) => {
+    const provider = parseProviderModelDiscoveryInput(input)
+    const fetchImpl = options.fetchImpl ?? fetch
+    const timeoutMs = options.timeoutMs ?? DEFAULT_PROVIDER_CONTROL_TIMEOUT_MS
+    const request = createRequestSignal(authorization.signal, timeoutMs, options)
     try {
-      payload = await readJsonBodyWithLimit(response)
-    } catch (error) {
-      // 体积超限是独立的失败语义，不能被伪装成「JSON 不合法」。
-      if (error instanceof ProviderResponseTooLargeError) throw error
-      throw new Error("Model list response was not valid JSON.")
-    }
-    if (!response.ok) {
-      const message = (payload as OpenAICompatibleResponse | null)?.error?.message
-      throw new Error(message || `Model list request failed with status ${response.status}.`)
-    }
-    const entries = (payload as { data?: unknown } | null)?.data
-    if (!Array.isArray(entries)) {
-      throw new Error("Model list response did not include a model data array.")
-    }
-    const models: string[] = []
-    const seen = new Set<string>()
-    for (const entry of entries) {
-      const id = typeof entry === "string" ? entry.trim() : (
-        entry && typeof entry === "object" && typeof (entry as { id?: unknown }).id === "string"
-          ? (entry as { id: string }).id.trim()
-          : ""
-      )
-      if (id && !seen.has(id)) {
-        seen.add(id)
-        models.push(id)
+      await assertProviderHostPermission(provider.baseUrl)
+      const start = (apiKey = provider.apiKey) => fetchImpl(buildProviderEndpoint(provider.baseUrl, "models"), {
+        method: "GET",
+        redirect: "error",
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: request.signal,
+      })
+      const response = await authorization.dispatch(start, options.credentialRequestGuard)
+      let payload: unknown = null
+      try {
+        payload = await readJsonBodyWithLimit(response)
+      } catch (error) {
+        // 体积超限是独立的失败语义，不能被伪装成「JSON 不合法」。
+        if (error instanceof ProviderResponseTooLargeError) throw error
+        throw new Error("Model list response was not valid JSON.")
       }
+      if (!response.ok) {
+        const message = (payload as OpenAICompatibleResponse | null)?.error?.message
+        throw new Error(message || `Model list request failed with status ${response.status}.`)
+      }
+      const entries = (payload as { data?: unknown } | null)?.data
+      if (!Array.isArray(entries)) {
+        throw new Error("Model list response did not include a model data array.")
+      }
+      const models: string[] = []
+      const seen = new Set<string>()
+      for (const entry of entries) {
+        const id = typeof entry === "string" ? entry.trim() : (
+          entry && typeof entry === "object" && typeof (entry as { id?: unknown }).id === "string"
+            ? (entry as { id: string }).id.trim()
+            : ""
+        )
+        if (id && !seen.has(id)) {
+          seen.add(id)
+          models.push(id)
+        }
+      }
+      if (models.length === 0) {
+        return { models, error: `${MANUAL_MODEL_FALLBACK_MESSAGE} No model IDs were returned.` }
+      }
+      return { models }
+    } catch (error) {
+      if (error instanceof AiConsentRequiredError) throw error
+      return {
+        models: [],
+        error: `${MANUAL_MODEL_FALLBACK_MESSAGE} ${request.didTimeout() ? providerTimeoutMessage("control", timeoutMs) : redactProviderError(error, provider.apiKey)}`
+      }
+    } finally {
+      request.cleanup()
     }
-    if (models.length === 0) {
-      return { models, error: `${MANUAL_MODEL_FALLBACK_MESSAGE} No model IDs were returned.` }
-    }
-    return { models }
-  } catch (error) {
-    return {
-      models: [],
-      error: `${MANUAL_MODEL_FALLBACK_MESSAGE} ${request.didTimeout() ? providerTimeoutMessage("control", timeoutMs) : redactProviderError(error, provider.apiKey)}`
-    }
-  } finally {
-    request.cleanup()
-  }
+  })
 }
 
 export function createOpenAICompatibleClient(
@@ -246,6 +255,7 @@ export function createOpenAICompatibleClient(
 ) {
   const provider = parseProviderConnectionInput(input)
   const fetchImpl = options.fetchImpl ?? fetch
+  const consentGuard = createAiConsentGuard(options.consentRevision)
 
   async function createChatCompletion({
     messages,
@@ -254,86 +264,99 @@ export function createOpenAICompatibleClient(
     timeoutMs: requestTimeoutOverride,
     timeoutPurpose = "generation"
   }: ChatCompletionOptions): Promise<string> {
-    await assertProviderHostPermission(provider.baseUrl)
-    let response: Response
-    let payload: OpenAICompatibleResponse
-    const timeoutMs = requestTimeoutOverride
-      ?? options.timeoutMs
-      ?? (provider.generationTimeoutSec ?? DEFAULT_PROVIDER_GENERATION_TIMEOUT_SEC) * 1000
-    const request = createRequestSignal(signal, timeoutMs, options)
     try {
-      const start = (apiKey: string) => fetchImpl(buildProviderEndpoint(provider.baseUrl, "chat/completions"), {
-        method: "POST",
-        // Reject redirects because 307/308 can forward chat context to another origin.
-        redirect: "error",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`
-        },
-        body: JSON.stringify({
-          model: provider.model,
-          temperature,
-          messages
-        }),
-        signal: request.signal
-      })
-      response = options.credentialRequestGuard
-        ? await options.credentialRequestGuard(start)
-        : await start(provider.apiKey)
-      if (!response.ok) {
-        const fallback = `Provider request failed with status ${response.status}.`
-        let providerMessage: string | null = null
-        if (response.headers.get("content-type")?.toLowerCase().includes("text/html")) {
-          // A gateway HTML error must not be parsed or surfaced as provider text.
-          // Cancel without waiting; the failure should reach the user immediately.
-          if (response.body) void response.body.cancel().catch(() => undefined)
-        } else {
-          try {
-            const errorPayload = (await readJsonBodyWithLimit(response)) as OpenAICompatibleResponse | null
-            providerMessage = typeof errorPayload?.error?.message === "string"
-              ? errorPayload.error.message.trim()
-              : null
-          } catch (readError) {
-            // Preserve the response-size guard; malformed HTTP error bodies
-            // should fall back to the safe status instead of leaking snippets.
-            if (readError instanceof ProviderResponseTooLargeError) throw readError
+      return await consentGuard.run(async (authorization) => {
+        await assertProviderHostPermission(provider.baseUrl)
+        let response: Response
+        let payload: OpenAICompatibleResponse
+        const timeoutMs = requestTimeoutOverride
+          ?? options.timeoutMs
+          ?? (provider.generationTimeoutSec ?? DEFAULT_PROVIDER_GENERATION_TIMEOUT_SEC) * 1000
+        const request = createRequestSignal(authorization.signal, timeoutMs, options)
+        try {
+          const start = (apiKey = provider.apiKey) => fetchImpl(buildProviderEndpoint(provider.baseUrl, "chat/completions"), {
+            method: "POST",
+            // Reject redirects because 307/308 can forward chat context to another origin.
+            redirect: "error",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${apiKey}`
+            },
+            body: JSON.stringify({
+              model: provider.model,
+              temperature,
+              messages
+            }),
+            signal: request.signal
+          })
+          response = await authorization.dispatch(start, options.credentialRequestGuard)
+          if (!response.ok) {
+            const fallback = `Provider request failed with status ${response.status}.`
+            let providerMessage: string | null = null
+            if (response.headers.get("content-type")?.toLowerCase().includes("text/html")) {
+              // A gateway HTML error must not be parsed or surfaced as provider text.
+              // Cancel without waiting; the failure should reach the user immediately.
+              if (response.body) void response.body.cancel().catch(() => undefined)
+            } else {
+              try {
+                const errorPayload = (await readJsonBodyWithLimit(response)) as OpenAICompatibleResponse | null
+                providerMessage = typeof errorPayload?.error?.message === "string"
+                  ? errorPayload.error.message.trim()
+                  : null
+              } catch (readError) {
+                // Preserve the response-size guard; malformed HTTP error bodies
+                // should fall back to the safe status instead of leaking snippets.
+                if (readError instanceof ProviderResponseTooLargeError) throw readError
+              }
+            }
+
+            throw new OpenAICompatibleClientError(redactProviderError(
+              providerMessage || fallback,
+              provider.apiKey,
+            ), { kind: "http", status: response.status })
           }
+          try {
+            payload = (await readJsonBodyWithLimit(response)) as OpenAICompatibleResponse
+          } catch (parseError) {
+            if (parseError instanceof SyntaxError) {
+              throw new OpenAICompatibleClientError("Provider response was not valid JSON.", { kind: "invalid-response" })
+            }
+            throw parseError
+          }
+        } catch (error) {
+          if (error instanceof AiConsentRequiredError) throw error
+          if (signal?.aborted) {
+            throw new OpenAICompatibleClientError(redactProviderError(error, provider.apiKey), { kind: "cancelled" })
+          }
+          if (request.didTimeout()) {
+            throw new OpenAICompatibleClientError(providerTimeoutMessage(timeoutPurpose, timeoutMs), { kind: "timeout" })
+          }
+          if (error instanceof OpenAICompatibleClientError) throw error
+          if (error instanceof ProviderResponseTooLargeError) {
+            throw new OpenAICompatibleClientError(redactProviderError(error, provider.apiKey), { kind: "invalid-response" })
+          }
+          throw new OpenAICompatibleClientError(redactProviderError(error, provider.apiKey), { kind: "network" })
+        } finally {
+          request.cleanup()
         }
-        throw new OpenAICompatibleClientError(redactProviderError(
-          providerMessage || fallback,
-          provider.apiKey,
-        ), { kind: "http", status: response.status })
-      }
-      try {
-        payload = (await readJsonBodyWithLimit(response)) as OpenAICompatibleResponse
-      } catch (parseError) {
-        if (parseError instanceof SyntaxError) {
-          throw new OpenAICompatibleClientError("Provider response was not valid JSON.", { kind: "invalid-response" })
-        }
-        throw parseError
-      }
+
+        const text = extractMessageText(payload.choices?.[0]?.message?.content)
+        if (!text) throw new OpenAICompatibleClientError(
+          "Provider response did not include assistant content.",
+          { kind: "invalid-response" }
+        )
+        return text
+      }, signal)
     } catch (error) {
+      // A parent task may already be aborted before the consent guard can
+      // enter the request body. Preserve the client's established diagnostic
+      // contract at this outer seam as well.
       if (signal?.aborted) {
+        if (error instanceof OpenAICompatibleClientError && error.kind === "cancelled") throw error
         throw new OpenAICompatibleClientError(redactProviderError(error, provider.apiKey), { kind: "cancelled" })
       }
-      if (request.didTimeout()) {
-        throw new OpenAICompatibleClientError(providerTimeoutMessage(timeoutPurpose, timeoutMs), { kind: "timeout" })
-      }
-      if (error instanceof OpenAICompatibleClientError) throw error
-      if (error instanceof ProviderResponseTooLargeError) {
-        throw new OpenAICompatibleClientError(redactProviderError(error, provider.apiKey), { kind: "invalid-response" })
-      }
-      throw new OpenAICompatibleClientError(redactProviderError(error, provider.apiKey), { kind: "network" })
-    } finally {
-      request.cleanup()
+      throw error
     }
-
-    const text = extractMessageText(payload.choices?.[0]?.message?.content)
-    if (!text) throw new OpenAICompatibleClientError(
-      "Provider response did not include assistant content.",
-      { kind: "invalid-response" }
-    )
-    return text
   }
 
   async function testConnection(): Promise<ConnectionTestResult> {
@@ -360,7 +383,9 @@ export function createOpenAICompatibleClient(
     }
   }
 
-  return { provider, createChatCompletion, testConnection }
+  const client = { provider, createChatCompletion, testConnection }
+  consentBoundClients.add(client)
+  return client
 }
 
 function extractMessageText(content: OpenAICompatibleResponse["choices"] extends Array<infer T>
@@ -377,3 +402,44 @@ function extractMessageText(content: OpenAICompatibleResponse["choices"] extends
 }
 
 export type { FetchLike, ProviderConnectionInput }
+
+/**
+ * Keeps injected clients behind the same consent boundary as the built-in
+ * Provider client. This is used by the exported Analysis/Final/Ask entrypoints,
+ * whose client injection seam must remain useful for tests without becoming an
+ * authorization bypass for direct internal callers.
+ */
+export function bindOpenAICompatibleClientToAiConsent(
+  client: ReturnType<typeof createOpenAICompatibleClient>,
+  consentRevision?: string,
+  credentialRequestGuard?: ProviderCredentialRequestGuard,
+) {
+  // An injected client owns its transport and captured API key. It cannot
+  // safely consume the credential runner's replacement key, so fail closed
+  // instead of silently dropping the credential destination/revision check.
+  if (credentialRequestGuard) {
+    throw new Error("An injected Provider client cannot be combined with credential authorization.")
+  }
+  const guard = createAiConsentGuard(consentRevision)
+  const alreadyConsentBound = consentBoundClients.has(client)
+  return {
+    ...client,
+    createChatCompletion(options: ChatCompletionOptions) {
+      return guard.run((authorization) => {
+        const invoke = () => client.createChatCompletion({
+          ...options,
+          signal: authorization.signal,
+        })
+        // A built-in client owns its inner consent lock. An arbitrary
+        // injected client has no such guarantee and must be admitted through
+        // the outer dispatch lock immediately before its method call.
+        return alreadyConsentBound ? invoke() : authorization.dispatch(invoke)
+      }, options.signal)
+    },
+    testConnection() {
+      return guard.run((authorization) => alreadyConsentBound
+        ? client.testConnection()
+        : authorization.dispatch(() => client.testConnection()))
+    },
+  }
+}

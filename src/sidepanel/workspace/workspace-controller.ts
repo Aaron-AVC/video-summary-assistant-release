@@ -1,6 +1,5 @@
 import type {
   TranscriptSegment,
-  VideoIdentity,
 } from "@/features/platform/types"
 import type {
   HistoryAnalysisSnapshot,
@@ -54,8 +53,9 @@ export type WorkspaceHistoryRestoreMode =
   | "saved-run"
 
 export type WorkspaceHistoryTranscriptPublication = {
+  localSourceId?: string
   cues: TranscriptSegment[]
-  identity: VideoIdentity | null
+  identity: HistoryRestoreSnapshot["transcript"]["identity"]
   title: string
   fingerprint: string | null
   rawVtt: string | null
@@ -148,6 +148,7 @@ export type WorkspaceHistoryPublicationResult =
  * The Ask identity the completed task was prepared against.
  */
 export type WorkspaceAskRequestedIdentity = {
+  localSourceId?: string
   contentKey: string
   analysisRunId: string
   threadId: string | null
@@ -160,6 +161,7 @@ export type WorkspaceAskRequestedIdentity = {
  * content key.
  */
 export type WorkspaceAskCurrentIdentity = {
+  localSourceId?: string
   contentKey: string | null
   analysisRunId: string
   threadId: string | null
@@ -210,6 +212,8 @@ export type WorkspaceAskPublicationResult =
 export type WorkspaceAnalysisPublicationTarget = {
   /** Captured once when the analysis task snapshot is built. */
   workspaceEpoch: number
+  currentLocalSourceId?: string
+  taskLocalSourceId?: string
   taskContentKey: string
   currentContentKey: string | null
 }
@@ -464,6 +468,12 @@ export class WorkspaceController {
     }
   }
 
+  changeTranscriptSource() {
+    this.workspaceEpoch += 1
+    this.invalidateLoadGeneration()
+    this.syncDisplaySelection({analysis:null, qaThreadId:null})
+  }
+
   captureEpoch(): number {
     return this.workspaceEpoch
   }
@@ -599,6 +609,7 @@ export class WorkspaceController {
     }
 
     effects.publishTranscript({
+      ...(snapshot.transcript.localSourceId ? {localSourceId:snapshot.transcript.localSourceId} : {}),
       cues: snapshot.transcript.cues,
       identity: snapshot.transcript.identity,
       title: snapshot.transcript.title,
@@ -620,7 +631,9 @@ export class WorkspaceController {
     effects.publishAnalysis(analysis)
     effects.setAnalysisCompleted()
 
-    await effects.restoreQaConversation({
+    if (analysis.localSourceId && !snapshot.transcript.exists) {
+      effects.clearAskWorkspace()
+    } else await effects.restoreQaConversation({
       contentKey: analysis.contentKey,
       analysisRunId: analysis.analysisRunId,
       transcriptFingerprint: snapshot.transcript.fingerprint,
@@ -694,6 +707,8 @@ export class WorkspaceController {
       && shouldPublishAnalysisToWorkspace(
         target.currentContentKey,
         target.taskContentKey,
+        target.currentLocalSourceId,
+        target.taskLocalSourceId,
       )
   }
 

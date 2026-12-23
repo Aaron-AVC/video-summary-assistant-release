@@ -4,14 +4,12 @@ const PLAYER_API_PATHS = new Set([
   "/x/web-interface/view",
   "/x/web-interface/nav",
   "/x/player/wbi/v2",
-  "/x/player/v2",
   "/x/v2/subtitle/web/view",
 ])
 const API_QUERY_KEYS: Record<string, ReadonlySet<string>> = {
   "/x/web-interface/view": new Set(["bvid"]),
   "/x/web-interface/nav": new Set(),
   "/x/player/wbi/v2": new Set(["aid", "cid", "bvid", "wts", "w_rid"]),
-  "/x/player/v2": new Set(["aid", "cid", "bvid"]),
   "/x/v2/subtitle/web/view": new Set(["oid", "pid", "context_ext", "type", "cur_production_type"]),
 }
 
@@ -46,11 +44,6 @@ export function isAllowedBilibiliResourceUrl(value: unknown): boolean {
           && url.searchParams.get("cur_production_type") === "0"
           && url.searchParams.get("context_ext") === '{"video_type":1}'
       }
-      if (url.pathname === "/x/player/v2") {
-        return keys.length === 3
-          && ["aid", "cid"].every((key) => /^\d+$/.test(url.searchParams.get(key) ?? ""))
-          && Boolean(url.searchParams.get("bvid") && /^BV[A-Za-z0-9]{10}$/.test(url.searchParams.get("bvid") ?? ""))
-      }
       return keys.length === 5
         && ["aid", "cid"].every((key) => /^\d+$/.test(url.searchParams.get(key) ?? ""))
         && Boolean(url.searchParams.get("bvid") && /^BV[A-Za-z0-9]{10}$/.test(url.searchParams.get("bvid") ?? ""))
@@ -65,9 +58,23 @@ export function isAllowedBilibiliResourceUrl(value: unknown): boolean {
 }
 
 export function isAllowedBilibiliTransport(resourceUrl: unknown, senderUrl: unknown): boolean {
-  return isAllowedBilibiliResourceUrl(resourceUrl)
-    && typeof senderUrl === "string"
-    && isSupportedBilibiliVideoUrl(senderUrl)
+  if (!isAllowedBilibiliResourceUrl(resourceUrl)
+    || typeof senderUrl !== "string"
+    || !isSupportedBilibiliVideoUrl(senderUrl)) return false
+
+  try {
+    const resource = new URL(resourceUrl as string)
+    if (resource.pathname !== "/x/web-interface/view" && resource.pathname !== "/x/player/wbi/v2") {
+      return true
+    }
+
+    const pageSegments = new URL(senderUrl).pathname.split("/").filter(Boolean)
+    const videoIndex = pageSegments.indexOf("video")
+    const pageBvid = videoIndex >= 0 ? pageSegments[videoIndex + 1] : null
+    return Boolean(pageBvid && resource.searchParams.get("bvid") === pageBvid)
+  } catch {
+    return false
+  }
 }
 
 export function isAllowedBilibiliSubtitleUrl(value: unknown): value is string {

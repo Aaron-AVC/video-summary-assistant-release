@@ -1,33 +1,40 @@
 import type { VideoAnalysis } from "@/features/analysis/lib/analysis-schema"
 import type { TranscriptSegment } from "@/features/platform/types"
+import { hasDocumentEvidence } from "@/lib/persistence/cache-identity"
 import type { KnowledgeItemEntity } from "@/lib/schemas/persistence"
 
 /**
- * Markdown export for the authoritative RuntimeBridge content only. Every
- * source carries its own `contentKey`; a source is included only when it
- * matches the requested runtime identity exactly. Bilibili parts therefore
- * stay isolated because the canonical key already carries the part suffix.
+ * The target and both evidence sections carry independent identities.
+ * Knowledge belongs to the video or part across transcript revisions.
  *
  * The formatter is byte-deterministic: it never reads the wall clock, so the
  * same runtime source and the same section selection always produce identical
  * text for both Copy and Download.
  */
 
-export type MarkdownExportIdentity = {
-  contentKey: string
-  platform: "youtube" | "bilibili"
-  videoId: string
-  partId: string | null
+type MarkdownEvidence = {
+  localSourceId?: string
+  transcriptFingerprint?: string | null
 }
 
-export type MarkdownExportAnalysisSource = {
+export type MarkdownExportIdentity = MarkdownEvidence & {
+  /** Pin the displayed historical run when exporting from Records. */
+  analysisRunId?: string | null
+  sourceLabel?: string | null
+  contentKey: string
+  platform: "youtube" | "bilibili" | null
+  videoId: string | null
+  partId?: string | null
+}
+
+export type MarkdownExportAnalysisSource = MarkdownEvidence & {
   contentKey: string | null
   analysis: VideoAnalysis
   analysisRunId: string | null
   lastAnalyzedAt: string | null
 }
 
-export type MarkdownExportTranscriptSource = {
+export type MarkdownExportTranscriptSource = MarkdownEvidence & {
   contentKey: string | null
   cues: TranscriptSegment[]
 }
@@ -83,6 +90,7 @@ export type MarkdownExportAvailabilityInput = {
 }
 
 const FILENAME_MAX_LENGTH = 80
+const DOCUMENT_LABEL = "Standalone transcript"
 
 /**
  * Whole-second timestamps without locale formatting, so the exported file is
@@ -112,8 +120,42 @@ function matchesIdentity(sourceContentKey: string | null, contentKey: string): b
   return sourceContentKey !== null && sourceContentKey === contentKey
 }
 
+// Never fall back to legacy platform behavior for a malformed document.
+function isDocumentTarget(identity: MarkdownExportIdentity): boolean {
+  return identity.platform === null || identity.videoId === null || identity.contentKey.startsWith("document:")
+}
+
+function matchesEvidence(
+  source: MarkdownExportAnalysisSource | MarkdownExportTranscriptSource,
+  identity: MarkdownExportIdentity
+): boolean {
+  if (!matchesIdentity(source.contentKey, identity.contentKey)) return false
+  if (source.localSourceId !== identity.localSourceId) return false
+  const fingerprint = identity.transcriptFingerprint ?? null
+  if (fingerprint !== (source.transcriptFingerprint ?? null)) return false
+  if (isDocumentTarget(identity)) return hasDocumentEvidence(identity)
+  // Only legacy platform exports can have two unknown fingerprints.
+  if (fingerprint === null) return identity.localSourceId === undefined
+  if (!fingerprint.trim()) return false
+  return identity.localSourceId === undefined || identity.localSourceId.trim().length > 0
+}
+
 function oneLine(value: string): string {
-  return value.replace(/\s+/g, " ").trim()
+  return value.replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim()
+}
+
+// Keep imported and model-generated prose literal, including GFM autolinks.
+// Escape input ampersands before introducing any character references.
+function literalText(value: string): string {
+  return oneLine(value)
+    .replace(/[\\`*_{}\[\]()#!|~$]/g, "\\$&")
+    .replace(/^(\d{1,9}\. |[-+=]+(?: |$))/, marker => marker.replace(/[.+=-]/g, "\\$&"))
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/:(?=\/\/)/g, "&#58;")
+    .replace(/\bwww\./gi, prefix => `${prefix.slice(0, 3)}&#46;`)
+    .replace(/@/g, "&#64;")
 }
 
 function hasUsableCues(cues: TranscriptSegment[]): boolean {
@@ -124,7 +166,7 @@ function exactKnowledgeItems(
   source: MarkdownExportKnowledgeSource | null,
   identity: MarkdownExportIdentity
 ): KnowledgeItemEntity[] {
-  if (source === null || !matchesIdentity(source.contentKey, identity.contentKey)) return []
+  if (source === null || isDocumentTarget(identity) || !matchesIdentity(source.contentKey, identity.contentKey)) return []
   return source.items.filter((item) => item.contentKey === identity.contentKey)
 }
 
@@ -135,7 +177,8 @@ function isAnalysisAvailable(
   return (
     source !== null &&
     source.analysis !== null &&
-    matchesIdentity(source.contentKey, identity.contentKey)
+    (identity.analysisRunId == null || identity.analysisRunId === source.analysisRunId) &&
+    matchesEvidence(source, identity)
   )
 }
 
@@ -145,15 +188,11 @@ function isTranscriptAvailable(
 ): boolean {
   return (
     source !== null &&
-    matchesIdentity(source.contentKey, identity.contentKey) &&
+    matchesEvidence(source, identity) &&
     hasUsableCues(source.cues)
   )
 }
 
-/**
- * Availability is derived from the authoritative runtime `contentKey`, so a
- * stale source can never make its section look exportable after a video switch.
- */
 export function resolveMarkdownExportAvailability(
   input: MarkdownExportAvailabilityInput
 ): MarkdownExportAvailability {
@@ -170,7 +209,7 @@ function appendKeyPoints(lines: string[], analysis: VideoAnalysis): void {
   lines.push("## Key points")
   lines.push("")
   for (const keyPoint of analysis.keyPoints) {
-    const text = oneLine(keyPoint.text)
+    const text = literalText(keyPoint.text)
     if (!text) continue
     if (keyPoint.startSec !== undefined && keyPoint.endSec !== undefined) {
       lines.push(`- **${formatRange(keyPoint.startSec, keyPoint.endSec)}** — ${text}`)
@@ -186,11 +225,11 @@ function appendChapters(lines: string[], analysis: VideoAnalysis): void {
   lines.push("## Chapters")
   lines.push("")
   for (const chapter of analysis.chapters) {
-    lines.push(`### ${formatRange(chapter.startSec, chapter.endSec)} ${oneLine(chapter.title)}`)
+    lines.push(`### ${formatRange(chapter.startSec, chapter.endSec)} ${literalText(chapter.title)}`)
     lines.push("")
-    lines.push(oneLine(chapter.summary))
+    lines.push(literalText(chapter.summary))
     lines.push("")
-    lines.push(oneLine(chapter.detail))
+    lines.push(literalText(chapter.detail))
     lines.push("")
   }
 }
@@ -199,7 +238,7 @@ function appendTranscript(lines: string[], cues: TranscriptSegment[]): void {
   lines.push("## Transcript")
   lines.push("")
   for (const cue of cues) {
-    const text = oneLine(cue.text)
+    const text = literalText(cue.text)
     if (!text) continue
     lines.push(`- **[${formatRange(cue.startSec, cue.endSec)}]** ${text}`)
   }
@@ -234,7 +273,7 @@ function knowledgeAnchor(item: KnowledgeItemEntity): string | null {
 
 function knowledgeLine(item: KnowledgeItemEntity): string {
   const label = item.kind === "bookmark" ? "Bookmark" : "Note"
-  const text = item.kind === "note" && item.text !== null ? oneLine(item.text) : ""
+  const text = item.kind === "note" && item.text !== null ? literalText(item.text) : ""
   const anchor = knowledgeAnchor(item)
 
   if (anchor === null) {
@@ -247,14 +286,12 @@ function appendKnowledge(lines: string[], items: KnowledgeItemEntity[]): void {
   if (items.length === 0) return
   lines.push("## Bookmarks and notes")
   lines.push("")
+  lines.push("Saved for this video or part across subtitle sources.")
+  lines.push("")
   for (const item of orderKnowledge(items)) {
     lines.push(knowledgeLine(item))
   }
   lines.push("")
-}
-
-function platformLabel(platform: MarkdownExportIdentity["platform"]): string {
-  return platform === "bilibili" ? "Bilibili" : "YouTube"
 }
 
 function sanitizeSegment(value: string): string {
@@ -276,6 +313,10 @@ export function sanitizeMarkdownFilename(
   title: string,
   identity: MarkdownExportIdentity
 ): string {
+  if (isDocumentTarget(identity)) {
+    const base = sanitizeSegment(title.slice(0, FILENAME_MAX_LENGTH)) || DOCUMENT_LABEL
+    return `${base}.md`
+  }
   const suffixSource = identity.partId
     ? `${identity.videoId}-p${identity.partId}`
     : identity.videoId
@@ -288,28 +329,46 @@ export function sanitizeMarkdownFilename(
   return `${combined}.md`
 }
 
+function appendHeader(lines: string[], request: MarkdownExportRequest): void {
+  const { identity } = request
+  const title = oneLine(request.title ?? "")
+  const label = literalText(identity.sourceLabel ?? "")
+  if (isDocumentTarget(identity)) {
+    lines.push(`# ${literalText(title || DOCUMENT_LABEL)}`, "")
+    lines.push(`- Source: ${DOCUMENT_LABEL}${label ? ` — ${label}` : ""}`)
+    lines.push("- Timeline: Subtitle timestamps", "")
+    return
+  }
+
+  lines.push(`# ${literalText(title || identity.videoId || identity.contentKey)}`, "")
+  lines.push(`- Platform: ${identity.platform === "bilibili" ? "Bilibili" : "YouTube"}`)
+  const local = identity.localSourceId !== undefined
+  const source = local ? "Local subtitles" : "Platform subtitles"
+  lines.push(`- Source: ${source}${label ? ` — ${label}` : ""}`)
+  lines.push(local ? "- Timeline: Subtitle timestamps" : "- Timeline: Video timestamps")
+  lines.push(`- Video ID: ${literalText(identity.videoId)}`)
+  if (identity.partId != null) lines.push(`- Part: ${literalText(identity.partId)}`)
+  const key = oneLine(identity.contentKey)
+  lines.push(`- Content key: ${key.includes("`") ? literalText(key) : `\`${key}\``}`)
+  const author = literalText(request.author ?? "")
+  if (author) lines.push(`- Author: ${author}`)
+  if (request.canonicalUrl && /^https?:\/\/[\w./?&=%:+-]+$/i.test(request.canonicalUrl)) {
+    lines.push(`- URL: ${request.canonicalUrl}`)
+  }
+  lines.push("")
+}
+
 export function buildMarkdownExport(request: MarkdownExportRequest): MarkdownExportResult {
   const { identity, sections } = request
   const includedSections: MarkdownExportSectionId[] = []
   const lines: string[] = []
-
-  const title = oneLine(request.title ?? "") || identity.videoId || identity.contentKey
-  lines.push(`# ${title}`)
-  lines.push("")
-  lines.push(`- Platform: ${platformLabel(identity.platform)}`)
-  lines.push(`- Video ID: ${identity.videoId}`)
-  if (identity.partId !== null) lines.push(`- Part: ${identity.partId}`)
-  lines.push(`- Content key: \`${identity.contentKey}\``)
-  const author = oneLine(request.author ?? "")
-  if (author) lines.push(`- Author: ${author}`)
-  if (request.canonicalUrl) lines.push(`- URL: ${oneLine(request.canonicalUrl)}`)
-  lines.push("")
+  appendHeader(lines, request)
 
   const analysis = request.analysis
   if (sections.analysis && analysis !== null && isAnalysisAvailable(analysis, identity)) {
     lines.push("## Summary")
     lines.push("")
-    lines.push(oneLine(analysis.analysis.summary))
+    lines.push(literalText(analysis.analysis.summary))
     lines.push("")
     appendKeyPoints(lines, analysis.analysis)
     appendChapters(lines, analysis.analysis)

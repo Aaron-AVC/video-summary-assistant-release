@@ -6,7 +6,7 @@ import {
 import {
   finalAnalysisPromptFits,
   planReductionGroups,
-  planTranscriptChunks,
+  planTranscriptChunksCooperatively,
   promptMessages,
   selectAnalysisStrategy,
   type AnalysisStrategy
@@ -19,6 +19,7 @@ import {
 } from "@/features/analysis/lib/analysis-preset"
 import type { VideoAnalysis } from "@/features/analysis/lib/analysis-schema"
 import {
+  bindOpenAICompatibleClientToAiConsent,
   createOpenAICompatibleClient,
   type ProviderCredentialRequestGuard,
 } from "@/features/analysis/lib/openai-compatible-client"
@@ -55,7 +56,7 @@ export type FinalAnalysisCheckpointHooks = {
 export type RunAnalysisOptions = {
   provider: ProviderConnectionInput
   transcript: {
-    videoId: string
+    videoId: string | null
     title?: string | null
     cues: TranscriptCue[]
     durationSec?: number | null
@@ -65,6 +66,8 @@ export type RunAnalysisOptions = {
   budgetPolicy?: AnalysisBudgetPolicy
   client?: AnalysisClient
   credentialRequestGuard?: ProviderCredentialRequestGuard
+  /** Consent revision captured by the user action before asynchronous preparation. */
+  consentRevision?: string
   signal?: AbortSignal
   /** Emits stage names and integer counters only, without provider or transcript text. */
   onProgress?: (event: AnalysisProgressEvent) => void
@@ -75,7 +78,7 @@ export type RunAnalysisOptions = {
 export type ChunkAnalysisResult = EvidenceSummary
 
 export type RunAnalysisResult = {
-  videoId: string
+  videoId: string | null
   strategy: AnalysisStrategy
   initialChunkCount: number
   reductionLevels: number
@@ -92,24 +95,32 @@ export async function runAnalysis(options: RunAnalysisOptions): Promise<RunAnaly
 
   const budgetPolicy = options.budgetPolicy ?? DEFAULT_ANALYSIS_BUDGET_POLICY
   validateAnalysisBudgetPolicy(budgetPolicy)
-  const preset = options.preset ?? DEFAULT_ANALYSIS_PRESET_STRATEGY
-  const strategy = selectAnalysisStrategy({
-    videoTitle: options.transcript.title,
-    cues: options.transcript.cues,
-    budgetPolicy,
-    preset
-  })
-  const client = options.client ?? createOpenAICompatibleClient(options.provider, {
-    credentialRequestGuard: options.credentialRequestGuard,
-  })
   const { signal } = options
+  throwIfAborted(signal)
+  const preset = options.preset ?? DEFAULT_ANALYSIS_PRESET_STRATEGY
+  const document = options.transcript.videoId === null
+  const source = { document, videoTitle: document ? null : options.transcript.title, preset }
+  const strategy = selectAnalysisStrategy({
+    ...source,
+    cues: options.transcript.cues,
+    budgetPolicy
+  })
+  const client = options.client
+    ? bindOpenAICompatibleClientToAiConsent(
+        options.client as ReturnType<typeof createOpenAICompatibleClient>,
+        options.consentRevision,
+        options.credentialRequestGuard,
+      )
+    : createOpenAICompatibleClient(options.provider, {
+        credentialRequestGuard: options.credentialRequestGuard,
+        consentRevision: options.consentRevision,
+      })
   throwIfAborted(signal)
 
   if (strategy === "single-pass") {
     const prompt = buildDirectAnalysisPrompt({
-      videoTitle: options.transcript.title,
-      cues: options.transcript.cues,
-      preset
+      ...source,
+      cues: options.transcript.cues
     })
     emitProgress(options, { kind: "direct" })
     const structured = await requestStructuredAnalysis({ client, prompt, options })
@@ -123,22 +134,24 @@ export async function runAnalysis(options: RunAnalysisOptions): Promise<RunAnaly
     }
   }
 
-  const chunks = planTranscriptChunks({
-    videoTitle: options.transcript.title,
+  // A browser task boundary lets queued input run before planning resumes.
+  async function yieldToInput() {
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    throwIfAborted(signal)
+  }
+
+  const chunks = await planTranscriptChunksCooperatively({
+    ...source,
     cues: options.transcript.cues,
-    budgetPolicy,
-    preset
-  })
+    budgetPolicy
+  }, yieldToInput)
   const chunkSummaries: ChunkAnalysisResult[] = []
   emitProgress(options, { kind: "map", completed: 0, total: chunks.length })
+  await yieldToInput()
 
   for (const [chunkIndex, chunk] of chunks.entries()) {
     throwIfAborted(signal)
-    const prompt = buildChunkAnalysisPrompt({
-      chunk,
-      videoTitle: options.transcript.title,
-      preset
-    })
+    const prompt = buildChunkAnalysisPrompt({ ...source, chunk })
     const summary = await requestCompletion(client, {
       messages: promptMessages(prompt),
       signal
@@ -156,13 +169,13 @@ export async function runAnalysis(options: RunAnalysisOptions): Promise<RunAnaly
   let survivingMapChunkIds = chunkSummaries.map((summary) => [summary.chunkId])
   let reductionLevels = 0
   while (!finalAnalysisPromptFits({
-    videoTitle: options.transcript.title,
+    ...source,
     summaries: survivingSummaries,
-    budgetPolicy,
-    preset
+    budgetPolicy
   })) {
     const nextLevel = reductionLevels + 1
     const groups = planReductionGroups({
+      document,
       level: nextLevel,
       summaries: survivingSummaries,
       budgetPolicy,
@@ -185,7 +198,7 @@ export async function runAnalysis(options: RunAnalysisOptions): Promise<RunAnaly
         continue
       }
 
-      const prompt = buildSummaryReductionPrompt({ level: nextLevel, summaries: group, preset })
+      const prompt = buildSummaryReductionPrompt({ document, level: nextLevel, summaries: group, preset })
       const summary = await requestCompletion(client, {
         messages: promptMessages(prompt),
         signal
@@ -212,9 +225,8 @@ export async function runAnalysis(options: RunAnalysisOptions): Promise<RunAnaly
   }
 
   const finalPrompt = buildFinalAnalysisPrompt({
-    videoTitle: options.transcript.title,
-    chunkSummaries: survivingSummaries,
-    preset
+    ...source,
+    chunkSummaries: survivingSummaries
   })
   const chunkCueRanges = createTranscriptChunkCueRanges(chunks)
   let checkpointPrepared = false

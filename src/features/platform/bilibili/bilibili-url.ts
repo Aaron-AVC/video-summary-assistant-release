@@ -1,5 +1,5 @@
 const BVID_PATTERN = /^BV[A-Za-z0-9]{10}$/
-const VIDEO_PATH_PATTERN = /^\/video\/(BV[A-Za-z0-9]{10})\/?$/
+const VIDEO_PATH_PATTERN = /^\/(?:zh-Hans\/)?video\/(BV[A-Za-z0-9]{10})\/?$/
 
 function parseUrl(value: URL | string): URL | null {
   try {
@@ -68,7 +68,7 @@ export function isValidBvid(value: unknown): value is string {
 export function getBilibiliVideoUrlError(value: URL | string): string | null {
   const url = parseUrl(value)
   if (!url || !isBilibiliOrigin(url)) return null
-  const match = url.pathname.match(/^\/video\/([^/]+)\/?$/)
+  const match = url.pathname.match(/^\/(?:zh-Hans\/)?video\/([^/]+)\/?$/)
   if (!match) return null
   if (!BVID_PATTERN.test(match[1] ?? "")) return "Bilibili BV ID 无效。"
   if (extractPageIndex(url) === null) return "Bilibili 分P编号无效。"

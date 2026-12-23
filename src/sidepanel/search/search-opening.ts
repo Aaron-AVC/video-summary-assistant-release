@@ -117,6 +117,7 @@ type PendingSearchResult = {
 }
 
 export type SearchOpener = {
+  cancel: () => void
   open: (result: SearchResult) => Promise<SearchOpeningOutcome>
   /**
    * Called whenever the runtime bridge publishes authoritative content. A
@@ -329,6 +330,10 @@ export function createSearchOpener(effects: SearchOpenerEffects): SearchOpener {
 
   return {
     open,
+    cancel() {
+      pending = null
+      openSequence++
+    },
     notifyRuntimeContent,
     pendingContentKey: () => pending?.result.contentKey ?? null,
   }

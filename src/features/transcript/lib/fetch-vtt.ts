@@ -1,5 +1,6 @@
 import {
   TranscriptUnsupportedError,
+  youtubeTerminalReason,
   type FetchLike,
   type FetchVttOptions,
   type FetchVttResult,
@@ -96,6 +97,8 @@ export async function fetchVtt({
       const response = await fetchImpl(sourceUrl, { credentials: "include" })
 
       if (!response.ok) {
+        const terminalError = createYouTubeTerminalHttpError(response.status)
+        if (terminalError) return { ok: false, error: terminalError }
         failedRequests.push(
           `${track.languageCode}/${describeTranscriptUrl(sourceUrl)}: ${response.status} ${response.statusText}`,
         )
@@ -149,6 +152,8 @@ export async function fetchExactTimedtext({
     })
 
     if (!response.ok) {
+      const terminalError = createYouTubeTerminalHttpError(response.status)
+      if (terminalError) return { ok: false, error: terminalError }
       return unsupported(
         "transcript_request_failed",
         `Live timedtext request failed with HTTP ${response.status}.`,
@@ -225,6 +230,15 @@ function unsupported(
     ok: false,
     error: new TranscriptUnsupportedError(reason, redactTranscriptFetchUrls(details)),
   }
+}
+
+export function createYouTubeTerminalHttpError(status: number): TranscriptUnsupportedError | null {
+  const reason = youtubeTerminalReason(status)
+  if (!reason) return null
+  const details = reason === "youtube_rate_limited"
+    ? "YouTube is limiting transcript requests (HTTP 429)."
+    : `YouTube denied access to the transcript (HTTP ${status}).`
+  return new TranscriptUnsupportedError(reason, details, status)
 }
 
 function convertTimedtextToVtt(sourceUrl: string, rawTranscript: string): string | null {

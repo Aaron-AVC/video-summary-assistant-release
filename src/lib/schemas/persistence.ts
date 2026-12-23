@@ -1,4 +1,6 @@
 import * as z from "zod"
+import { parseContentKey } from "@/features/platform/content-key"
+import { isDocumentKey } from "@/features/transcript/lib/document"
 
 import {
   persistedKeyPointSchema,
@@ -39,6 +41,46 @@ export const transcriptCueSchema = z.object({
   path: ["endSec"]
 })
 
+const ownerKeySchema = z.string().refine(key => parseContentKey(key) !== null)
+const documentKeySchema = z.string().refine(isDocumentKey)
+const localSourceIdSchema = z.string().min(1).refine(id => id !== "platform" && id.trim() === id)
+const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/)
+const videoKeySchema = z.string().trim().min(1).refine(key => !key.startsWith("document:"))
+const documentIdentity = {
+  contentKey: documentKeySchema,
+  localSourceId: localSourceIdSchema,
+  videoId: z.null(),
+  platform: z.null(),
+  partId: z.null()
+}
+const documentAnalysis = { ...documentIdentity, transcriptFingerprint: sha256Schema }
+
+export const localTranscriptSchema = z.object({
+  ownerKey: z.string().refine(key => isDocumentKey(key) || parseContentKey(key) !== null),
+  sourceId: localSourceIdSchema,
+  createdAt: z.number().int().nonnegative(),
+  parserVersion: z.literal(1),
+  label: z.string().trim().min(1).regex(/^[^/\\\x00-\x1f\x7f]+$/),
+  format: z.enum(["srt", "vtt"]),
+  language: z.string().refine(value => {
+    try { return Intl.getCanonicalLocales(value).length === 1 } catch { return false }
+  }).nullable(),
+  fileSha256: sha256Schema,
+  fingerprint: sha256Schema,
+  cues: z.array(transcriptCueSchema).min(1).max(MAX_TRANSCRIPT_CUES).refine(cues =>
+    cues.every((cue, index) => cue.endSec > cue.startSec &&
+      (index === 0 || cue.startSec >= cues[index - 1].startSec)))
+})
+
+export const transcriptSelectionSchema = z.object({
+  ownerKey: ownerKeySchema,
+  revision: z.number().int().nonnegative(),
+  selected: z.union([z.literal("platform"), localSourceIdSchema]).nullable()
+})
+
+export type LocalTranscriptEntity = z.infer<typeof localTranscriptSchema>
+export type TranscriptSelectionEntity = z.infer<typeof transcriptSelectionSchema>
+
 export const providerConfigSchema = z.object({
   id: z.string().min(1),
   name: z.string().trim().min(1),
@@ -60,11 +102,12 @@ export const providerConfigExportSchema = z.object({
   isDefault: z.boolean().optional(),
   hasApiKey: z.boolean()
 })
-export const transcriptSnapshotSchema = z.object({
+const videoSnapshotSchema = z.object({
+  localSourceId: localSourceIdSchema.optional(),
   id: z.string().min(1),
   videoId: z.string().trim().min(1),
   platform: z.enum(["youtube", "bilibili"]).optional(),
-  contentKey: z.string().trim().min(1).optional(),
+  contentKey: videoKeySchema.optional(),
   partId: z.string().trim().min(1).nullable().optional(),
   fingerprint: z.string().trim().min(1).nullable().optional(),
   language: z.string().trim().min(1).nullable(),
@@ -75,11 +118,17 @@ export const transcriptSnapshotSchema = z.object({
   updatedAt: isoDateTimeSchema
 })
 
-export const segmentSummarySchema = z.object({
+// Legacy video rows may omit platform. Only an explicit null selects a document.
+export const transcriptSnapshotSchema = z.discriminatedUnion("platform", [videoSnapshotSchema, videoSnapshotSchema.extend({
+  ...documentIdentity, fingerprint: sha256Schema, sourceUrl: z.null(), rawVtt: z.null(),
+  cues: localTranscriptSchema.shape.cues
+})])
+
+const videoSegmentSchema = z.object({
   id: z.string().min(1),
   analysisRunId: z.string().min(1),
   videoId: z.string().trim().min(1),
-  contentKey: z.string().trim().min(1).optional(),
+  contentKey: videoKeySchema.optional(),
   title: z.string().trim().min(1),
   summary: z.string().trim().min(1),
   detail: z.string().trim().min(1).optional(),
@@ -87,16 +136,20 @@ export const segmentSummarySchema = z.object({
   endSec: z.number().min(0),
   createdAt: isoDateTimeSchema,
   updatedAt: isoDateTimeSchema
-}).refine((segment) => segment.endSec >= segment.startSec, {
+})
+export const segmentSummarySchema = z.union([videoSegmentSchema, videoSegmentSchema.extend({
+  videoId: z.null(), contentKey: documentKeySchema
+})]).refine((segment) => segment.endSec >= segment.startSec, {
   message: "End time must be greater than or equal to start time",
   path: ["endSec"]
 })
 
-export const analysisRunSchema = z.object({
+const videoRunSchema = z.object({
+  localSourceId: localSourceIdSchema.optional(),
   id: z.string().min(1),
   videoId: z.string().trim().min(1),
   platform: z.enum(["youtube", "bilibili"]).optional(),
-  contentKey: z.string().trim().min(1).optional(),
+  contentKey: videoKeySchema.optional(),
   partId: z.string().trim().min(1).nullable().optional(),
   transcriptSnapshotId: z.string().min(1),
   providerConfigId: z.string().min(1).nullable(),
@@ -117,11 +170,13 @@ export const analysisRunSchema = z.object({
   completedAt: isoDateTimeSchema.nullable()
 })
 
+export const analysisRunSchema = z.discriminatedUnion("platform", [videoRunSchema, videoRunSchema.extend(documentAnalysis)])
+
 export const recentVideoSchema = z.object({
   videoId: z.string().trim().min(1),
   analysisRunId: z.string().min(1).optional(),
   platform: z.enum(["youtube", "bilibili"]).optional(),
-  contentKey: z.string().trim().min(1).optional(),
+  contentKey: videoKeySchema.optional(),
   partId: z.string().trim().min(1).nullable().optional(),
   title: z.string().trim().min(1),
   channelTitle: z.string().trim().min(1).nullable(),
@@ -133,7 +188,7 @@ export const recentVideoSchema = z.object({
 })
 
 export const videoRecordSchema = z.object({
-  contentKey: z.string().trim().min(1),
+  contentKey: videoKeySchema,
   platform: z.enum(["youtube", "bilibili"]),
   videoId: z.string().trim().min(1),
   partId: z.string().trim().min(1).nullable(),
@@ -149,7 +204,7 @@ export const videoRecordSchema = z.object({
 
 export const transcriptCacheSchema = z.object({
   id: z.string().min(1),
-  contentKey: z.string().trim().min(1),
+  contentKey: videoKeySchema,
   platform: z.enum(["youtube", "bilibili"]),
   videoId: z.string().trim().min(1),
   partId: z.string().trim().min(1).nullable(),
@@ -157,15 +212,17 @@ export const transcriptCacheSchema = z.object({
   fingerprintVersion: z.number().int().positive().nullable().optional(),
   language: z.string().trim().min(1).nullable(),
   sourceUrl: z.string().trim().url().nullable(),
+  bilibiliResourceKey: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   rawVtt: z.string().nullable(),
   cues: z.array(transcriptCueSchema).max(MAX_TRANSCRIPT_CUES),
   createdAt: isoDateTimeSchema,
   updatedAt: isoDateTimeSchema
 })
 
-export const analysisCacheSchema = z.object({
+const videoAnalysisCacheSchema = z.object({
+  localSourceId: localSourceIdSchema.optional(),
   cacheKey: z.string().trim().min(1),
-  contentKey: z.string().trim().min(1),
+  contentKey: videoKeySchema,
   platform: z.enum(["youtube", "bilibili"]),
   videoId: z.string().trim().min(1),
   partId: z.string().trim().min(1).nullable(),
@@ -181,9 +238,14 @@ export const analysisCacheSchema = z.object({
   updatedAt: isoDateTimeSchema
 })
 
-export const qaAnswerSchema = z.object({
+export const analysisCacheSchema = z.discriminatedUnion("platform", [videoAnalysisCacheSchema, videoAnalysisCacheSchema.extend({
+  ...documentAnalysis, analysisRunId: z.string().min(1)
+})])
+
+const videoAnswerSchema = z.object({
+  localSourceId: localSourceIdSchema.optional(),
   cacheKey: z.string().trim().min(1),
-  contentKey: z.string().trim().min(1),
+  contentKey: videoKeySchema,
   transcriptFingerprint: z.string().trim().min(1),
   analysisRunId: z.string().min(1),
   providerProfileId: z.string().trim().min(1),
@@ -197,9 +259,14 @@ export const qaAnswerSchema = z.object({
   updatedAt: isoDateTimeSchema
 })
 
-export const qaThreadSchema = z.object({
+export const qaAnswerSchema = z.union([videoAnswerSchema, videoAnswerSchema.extend({
+  contentKey: documentKeySchema, localSourceId: localSourceIdSchema, transcriptFingerprint: sha256Schema
+})])
+
+const videoThreadSchema = z.object({
+  localSourceId: localSourceIdSchema.optional(),
   id: z.string().min(1),
-  contentKey: z.string().trim().min(1),
+  contentKey: videoKeySchema,
   platform: z.enum(["youtube", "bilibili"]),
   videoId: z.string().trim().min(1),
   partId: z.string().trim().min(1).nullable(),
@@ -212,6 +279,8 @@ export const qaThreadSchema = z.object({
   createdAt: isoDateTimeSchema,
   updatedAt: isoDateTimeSchema
 })
+
+export const qaThreadSchema = z.discriminatedUnion("platform", [videoThreadSchema, videoThreadSchema.extend(documentAnalysis)])
 
 export const qaMessageCitationSchema = z.object({
   text: z.string().optional(),
@@ -233,14 +302,17 @@ export const qaMessageSuggestedJumpSchema = z.object({
 })
 
 export const qaMessageSchema = z.object({
+  localSourceId: localSourceIdSchema.optional(),
   id: z.string().min(1),
   threadId: z.string().min(1),
   sequence: z.number().int().nonnegative(),
   role: z.enum(["user", "assistant"]),
+  replyToUserMessageId: z.string().min(1).optional(),
   content: z.string().trim().min(1),
   citations: z.array(qaMessageCitationSchema).max(MAX_ASK_CITATIONS).optional(),
   suggestedJumps: z.array(qaMessageSuggestedJumpSchema).max(MAX_ASK_SUGGESTED_JUMPS).optional(),
   followUps: z.array(z.string().trim().min(1)).max(MAX_ASK_FOLLOW_UPS).optional(),
+  contextLimited: z.boolean().optional(),
   createdAt: isoDateTimeSchema
 })
 
@@ -262,7 +334,7 @@ export const MAX_KNOWLEDGE_NOTE_LENGTH = 10000
 export const knowledgeItemSchema = z.object({
   id: z.string().min(1),
   kind: knowledgeItemKindSchema,
-  contentKey: z.string().trim().min(1),
+  contentKey: videoKeySchema,
   platform: z.enum(["youtube", "bilibili"]),
   videoId: z.string().trim().min(1),
   partId: z.string().trim().min(1).nullable(),
@@ -333,6 +405,8 @@ export const knowledgeItemSchema = z.object({
 })
 
 export const persistenceExportSchema = z.object({
+  localTranscripts: z.array(localTranscriptSchema).max(MAX_EXPORTED_ROWS_PER_TABLE).optional(),
+  transcriptSelections: z.array(transcriptSelectionSchema).max(MAX_EXPORTED_ROWS_PER_TABLE).optional(),
   providerConfigs: z.array(providerConfigExportSchema).max(MAX_EXPORTED_ROWS_PER_TABLE),
   transcriptSnapshots: z.array(transcriptSnapshotSchema).max(MAX_EXPORTED_ROWS_PER_TABLE),
   analysisRuns: z.array(analysisRunSchema).max(MAX_EXPORTED_ROWS_PER_TABLE),

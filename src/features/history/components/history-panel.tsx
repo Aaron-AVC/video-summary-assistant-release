@@ -1,3 +1,5 @@
+import { db } from "@/lib/db"
+import { LocalRecords } from "./local-records"
 import { useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
 
@@ -7,10 +9,7 @@ import {
   RecentAnalysisList,
   type RecentAnalysisListItem
 } from "@/features/history/components/recent-analysis-list"
-import {
-  PENDING_HISTORY_OPEN_KEY,
-  type PendingHistoryOpenPayload
-} from "@/features/history/lib/pending-history-open"
+import { publishHistoryOpen } from "@/features/history/lib/pending-history-open"
 import { useI18n } from "@/lib/i18n/i18n-provider"
 
 const FULL_HISTORY_LIMIT = 200
@@ -42,7 +41,7 @@ export function HistoryPanel() {
     setIsLoading(true)
     setLoadError(null)
     try {
-      const records = await historyRepository.listRecentAnalyses(FULL_HISTORY_LIMIT)
+      const records = await historyRepository.listRecentAnalyses(FULL_HISTORY_LIMIT, true)
       const next = records.map(({ recentVideo, analysis }) =>
         toListItem(recentVideo, analysis?.status ?? null)
       )
@@ -58,38 +57,13 @@ export function HistoryPanel() {
     void reload()
   }, [reload])
 
-  const handleSelect = useCallback(async (videoId: string, contentKey?: string, analysisRunId?: string) => {
-    // Push the request into chrome.storage so the sidepanel can react
-    // whether or not it is currently mounted. The sidepanel listens for
-    // changes on this key, loads the referenced analysis, and clears the
-    // key on its side. We intentionally bypass chrome.tabs.create so the
-    // user is not yanked away from Settings into a YouTube watch page —
-    // the sidepanel renders the cached analysis directly.
-    const payload: PendingHistoryOpenPayload = {
-      videoId,
-      contentKey,
-      analysisRunId,
-      requestedAt: Date.now()
-    }
+  const handleSelect = useCallback(async (videoId: string | null, contentKey?: string, analysisRunId?: string, localSourceId?: string) => {
     try {
-      await chrome.storage?.local?.set({ [PENDING_HISTORY_OPEN_KEY]: payload })
+      await publishHistoryOpen({ videoId, contentKey, analysisRunId, localSourceId })
     } catch {
-      // chrome.storage may be unavailable in non-extension test contexts.
+      toast.error(t("history.loadFailed"))
     }
-    // Best-effort: open the sidepanel for the active window so the user
-    // sees the result without having to click the toolbar icon. This call
-    // requires a user gesture, which the click on this button satisfies.
-    try {
-      const win = await chrome.windows?.getCurrent?.()
-      if (win?.id != null && chrome.sidePanel?.open) {
-        await chrome.sidePanel.open({ windowId: win.id })
-      }
-    } catch {
-      // Older Chrome builds reject sidePanel.open without an active tab —
-      // ignore, the sidepanel will pick up the storage signal next time
-      // the user opens it.
-    }
-  }, [])
+  }, [t])
 
   const handleDeleteAnalysis = useCallback(async (item: RecentAnalysisListItem) => {
     if (!item.analysisRunId) return
@@ -109,8 +83,9 @@ export function HistoryPanel() {
   const handleDeleteVideo = useCallback(async (item: RecentAnalysisListItem) => {
     if (!item.contentKey) return
     if (!window.confirm(`${t("history.deleteVideoPrompt")}\n\n${item.title}`)) return
-    if (!window.confirm(t("history.deleteVideoDetail", { title: item.title }))) return
     try {
+      const count = await db.localTranscripts.where("ownerKey").equals(item.contentKey).count()
+      if (!window.confirm(t("history.deleteVideoDetail", {title:item.title, owner:item.contentKey, count}))) return
       await performDestructiveOperation(
         "delete-video-data",
         { contentKey: item.contentKey },
@@ -123,6 +98,8 @@ export function HistoryPanel() {
   }, [reload, t])
 
   return (
+    <>
+    <LocalRecords open={handleSelect} />
     <RecentAnalysisList
       items={items}
       isLoading={isLoading}
@@ -136,5 +113,6 @@ export function HistoryPanel() {
       emptyMatchMessage={t("history.noFullMatch")}
       scrollHeightClassName="h-[32rem]"
     />
+    </>
   )
 }
